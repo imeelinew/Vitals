@@ -681,7 +681,7 @@ final class AppListView: NSView {
     ]
     private let sectionHeaderAttributes: [NSAttributedString.Key: Any] = [
         .font: NSFont.systemFont(ofSize: 11, weight: .medium),
-        .foregroundColor: NSColor.tertiaryLabelColor
+        .foregroundColor: NSColor.secondaryLabelColor
     ]
     private let emptyStateAttributes: [NSAttributedString.Key: Any] = [
         .font: NSFont.systemFont(ofSize: 12, weight: .regular),
@@ -692,8 +692,11 @@ final class AppListView: NSView {
     private let quitSymbol = SymbolCache.image(named: "xmark", pointSize: 10.5, weight: .semibold)
     private let shieldAddSymbol = SymbolCache.image(named: "shield", pointSize: 11.5, weight: .medium)
     private let shieldRemoveSymbol = SymbolCache.image(named: "shield.slash", pointSize: 11.5, weight: .medium)
-    private let shieldHeaderSymbol = SymbolCache.image(named: "shield.fill", pointSize: 9.5, weight: .medium)
-    private let checkSymbol = SymbolCache.image(named: "checkmark", pointSize: 9.5, weight: .bold)
+    private let selectedBadgeSymbol = NSImage(systemSymbolName: "checkmark.circle.fill", accessibilityDescription: nil)?
+        .withSymbolConfiguration(
+            NSImage.SymbolConfiguration(pointSize: 16, weight: .regular)
+                .applying(.init(paletteColors: [.white, .controlAccentColor]))
+        )
 
     override var isFlipped: Bool { true }
 
@@ -1022,23 +1025,18 @@ final class AppListView: NSView {
         if let frame = safeHeaderFrame {
             NSGraphicsContext.saveGraphicsState()
             NSGraphicsContext.current?.cgContext.setAlpha(safeHeaderOpacity)
-            var textX = frame.minX
-            if let symbol = shieldHeaderSymbol {
-                let symbolRect = NSRect(
-                    x: frame.minX,
-                    y: round(frame.midY - symbol.size.height / 2),
-                    width: symbol.size.width,
-                    height: symbol.size.height
-                )
-                drawTintedSymbol(symbol, in: symbolRect, color: NSColor.tertiaryLabelColor)
-                textX = symbolRect.maxX + 4
-            }
             let title = "安全区" as NSString
             let titleSize = title.size(withAttributes: sectionHeaderAttributes)
             title.draw(
-                at: NSPoint(x: textX, y: round(frame.midY - titleSize.height / 2)),
+                at: NSPoint(x: frame.minX, y: round(frame.midY - titleSize.height / 2)),
                 withAttributes: sectionHeaderAttributes
             )
+            let dividerX = ceil(frame.minX + titleSize.width + 8)
+            let dividerWidth = frame.maxX - dividerX
+            if dividerWidth > 0 {
+                NSColor.separatorColor.setFill()
+                NSRect(x: dividerX, y: floor(frame.midY), width: dividerWidth, height: 1).fill()
+            }
             NSGraphicsContext.restoreGraphicsState()
         }
 
@@ -1161,24 +1159,21 @@ final class AppListView: NSView {
             }
             trailingRightEdge = leftMostButton - 8
         } else if row.isSelected {
-            let badgeSize: CGFloat = 16
+            let badgeSize = selectedBadgeSymbol?.size ?? NSSize(width: 16, height: 16)
             let badgeRect = NSRect(
-                x: row.frame.maxX - rowHorizontalBleed - badgeSize,
-                y: round(row.frame.midY - badgeSize / 2),
-                width: badgeSize,
-                height: badgeSize
+                x: row.frame.maxX - rowHorizontalBleed - badgeSize.width,
+                y: round(row.frame.midY - badgeSize.height / 2),
+                width: badgeSize.width,
+                height: badgeSize.height
             )
-            NSColor.controlAccentColor.setFill()
-            NSBezierPath(ovalIn: badgeRect).fill()
-            if let check = checkSymbol {
-                let checkRect = NSRect(
-                    x: round(badgeRect.midX - check.size.width / 2),
-                    y: round(badgeRect.midY - check.size.height / 2),
-                    width: check.size.width,
-                    height: check.size.height
-                )
-                drawTintedSymbol(check, in: checkRect, color: .white)
-            }
+            selectedBadgeSymbol?.draw(
+                in: badgeRect,
+                from: .zero,
+                operation: .sourceOver,
+                fraction: 1,
+                respectFlipped: true,
+                hints: nil
+            )
 
             let memAttrs = row.isSafe ? safeMemoryAttributes : memoryAttributes
             let memSize = (row.memoryText as NSString).size(withAttributes: memAttrs)
@@ -1244,7 +1239,7 @@ final class AppListView: NSView {
     private func drawTintedSymbol(_ symbol: NSImage, in rect: NSRect, color: NSColor) {
         guard let tinted = symbol.copy() as? NSImage else { return }
         tinted.isTemplate = false
-        let rendered = NSImage(size: rect.size, flipped: true) { bounds in
+        let rendered = NSImage(size: rect.size, flipped: false) { bounds in
             tinted.draw(in: bounds)
             color.setFill()
             bounds.fill(using: .sourceAtop)
