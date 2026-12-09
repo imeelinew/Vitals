@@ -8,9 +8,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var instanceLockFD: Int32 = -1
     private var statusItem: NSStatusItem!
     private let windowManagement = WindowManagementService()
-    private let collector = MetricsCollector()
     private let updateService = UpdateService()
-    private let panelMenuItem = NSMenuItem()
     private let appListItem = NSMenuItem()
     private var launchAtLoginItem: NSMenuItem?
     private var checkForUpdatesItem: NSMenuItem?
@@ -31,11 +29,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         statusItem.button?.image = symbol
         statusItem.button?.imagePosition = .imageOnly
 
-        collector.onUpdate = { [weak self] in
-            self?.panelMenuItem.view?.needsDisplay = true
-        }
         windowManagement.start()
-        collector.start()
         buildMenu()
     }
 
@@ -91,22 +85,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let menu = NSMenu()
         menu.delegate = self
 
-        menu.addItem(panelMenuItem)
-        menu.addItem(.separator())
         menu.addItem(appListItem)
-
         menu.addItem(.separator())
+
+        let moreItem = NSMenuItem(title: "更多", action: nil, keyEquivalent: "")
+        let moreMenu = NSMenu()
 
         let launchItem = NSMenuItem(title: "开机自启", action: #selector(toggleLaunchAtLogin), keyEquivalent: "")
         launchItem.target = self
         launchItem.state = LaunchAtLogin.isEnabled ? .on : .off
-        menu.addItem(launchItem)
+        moreMenu.addItem(launchItem)
         self.launchAtLoginItem = launchItem
 
         let checkItem = NSMenuItem(title: "检查更新…", action: #selector(checkForUpdates), keyEquivalent: "")
         checkItem.target = self
-        menu.addItem(checkItem)
+        moreMenu.addItem(checkItem)
         self.checkForUpdatesItem = checkItem
+
+        moreItem.submenu = moreMenu
+        menu.addItem(moreItem)
 
         let quitItem = NSMenuItem(title: "退出 Vitals", action: #selector(quit), keyEquivalent: "q")
         quitItem.target = self
@@ -139,11 +136,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
 extension AppDelegate: NSMenuDelegate {
     func menuNeedsUpdate(_ menu: NSMenu) {
-        collector.sampleOnce()
-
-        panelMenuItem.view = panelMenuItem.view ?? StatusPanelView(collector: collector)
-        panelMenuItem.view?.needsDisplay = true
-
         let appList = appListItem.view as? AppListView ?? AppListView()
         appListItem.view = appList
         appList.refresh()
@@ -153,7 +145,6 @@ extension AppDelegate: NSMenuDelegate {
     }
 
     func menuDidClose(_ menu: NSMenu) {
-        panelMenuItem.view = nil
         appListItem.view = nil
 
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {

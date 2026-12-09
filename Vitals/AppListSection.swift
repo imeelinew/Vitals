@@ -10,7 +10,11 @@ struct RunningAppInfo {
     var memoryBytes: UInt64 = 0
 
     var memoryText: String {
-        let mb = Double(memoryBytes) / 1_048_576
+        Self.formatBytes(memoryBytes)
+    }
+
+    static func formatBytes(_ bytes: UInt64) -> String {
+        let mb = Double(bytes) / 1_048_576
         if mb >= 1024 {
             return String(format: "%.1f GB", mb / 1024)
         }
@@ -175,67 +179,132 @@ enum AppListSection {
 }
 
 private enum AppIcon {
-    static let size = NSSize(width: 16, height: 16)
+    static let size = NSSize(width: 20, height: 20)
 
-    static func downsampled(for bundleURL: URL?) -> NSImage? {
+    static func rendered(for bundleURL: URL?) -> NSImage? {
         guard let path = bundleURL?.path else { return nil }
         let source = NSWorkspace.shared.icon(forFile: path)
         guard source.isValid, source.size.width > 0, source.size.height > 0 else { return nil }
 
-        let target = NSImage(size: size)
-        target.lockFocus()
-        NSGraphicsContext.current?.imageInterpolation = .high
-        source.draw(
-            in: NSRect(origin: .zero, size: size),
-            from: NSRect(origin: .zero, size: source.size),
-            operation: .copy,
-            fraction: 1
-        )
-        target.unlockFocus()
-        return target
+        return NSImage(size: size, flipped: false) { rect in
+            NSGraphicsContext.current?.imageInterpolation = .high
+            source.draw(
+                in: rect,
+                from: NSRect(origin: .zero, size: source.size),
+                operation: .sourceOver,
+                fraction: 1
+            )
+            return true
+        }
     }
 }
 
-private class DestructiveButton: NSButton {
-    var isProminent = false
+private enum SymbolCache {
+    static func image(named name: String, pointSize: CGFloat, weight: NSFont.Weight = .medium) -> NSImage? {
+        let config = NSImage.SymbolConfiguration(pointSize: pointSize, weight: weight)
+        let symbol = NSImage(systemSymbolName: name, accessibilityDescription: nil)?
+            .withSymbolConfiguration(config)
+        symbol?.isTemplate = true
+        return symbol
+    }
+}
+
+private class PillActionButton: NSButton {
+    enum Tone {
+        case neutral
+        case destructive
+    }
+
+    var tone: Tone = .neutral {
+        didSet { needsDisplay = true }
+    }
+
+    private(set) var isHovered = false
+    private var hoverTrackingArea: NSTrackingArea?
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let hoverTrackingArea {
+            removeTrackingArea(hoverTrackingArea)
+        }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        hoverTrackingArea = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        isHovered = true
+        needsDisplay = true
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        isHovered = false
+        needsDisplay = true
+    }
 
     override func draw(_ dirtyRect: NSRect) {
-        let path = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: 6, yRadius: 6)
-        let fillOpacity: CGFloat = (isProminent ? 0.14 : 0.06) + (isHighlighted ? 0.04 : 0)
-        let color = isEnabled ? NSColor.systemRed : NSColor.disabledControlTextColor
-        color.withAlphaComponent(fillOpacity).setFill()
+        let rect = bounds.insetBy(dx: 0.5, dy: 0.5)
+        let path = NSBezierPath(roundedRect: rect, xRadius: 8, yRadius: 8)
+
+        let fillColor: NSColor
+        let strokeColor: NSColor
+        let textColor: NSColor
+
+        if !isEnabled {
+            fillColor = NSColor.labelColor.withAlphaComponent(0.03)
+            strokeColor = NSColor.labelColor.withAlphaComponent(0.06)
+            textColor = NSColor.tertiaryLabelColor
+        } else {
+            switch tone {
+            case .neutral:
+                let alpha: CGFloat = isHighlighted ? 0.13 : (isHovered ? 0.10 : 0.06)
+                fillColor = NSColor.labelColor.withAlphaComponent(alpha)
+                strokeColor = NSColor.labelColor.withAlphaComponent(isHovered ? 0.14 : 0.09)
+                textColor = NSColor.labelColor.withAlphaComponent(0.9)
+            case .destructive:
+                let alpha: CGFloat = isHighlighted ? 0.22 : (isHovered ? 0.17 : 0.11)
+                fillColor = NSColor.systemRed.withAlphaComponent(alpha)
+                strokeColor = NSColor.systemRed.withAlphaComponent(isHovered ? 0.36 : 0.22)
+                textColor = NSColor.systemRed
+            }
+        }
+
+        fillColor.setFill()
         path.fill()
-        color.withAlphaComponent(isProminent ? 0.38 : 0.16).setStroke()
+        strokeColor.setStroke()
         path.lineWidth = 1
         path.stroke()
 
         let attributes: [NSAttributedString.Key: Any] = [
-            .font: font ?? NSFont.systemFont(ofSize: 11, weight: .medium),
-            .foregroundColor: isEnabled
-                ? NSColor.systemRed.withAlphaComponent(isProminent ? 1 : 0.8)
-                : NSColor.disabledControlTextColor
+            .font: font ?? NSFont.systemFont(ofSize: 12, weight: .medium),
+            .foregroundColor: textColor
         ]
         let text = title as NSString
         let size = text.size(withAttributes: attributes)
         text.draw(
-            at: NSPoint(x: bounds.midX - size.width / 2, y: bounds.midY - size.height / 2),
+            at: NSPoint(x: round(bounds.midX - size.width / 2), y: round(bounds.midY - size.height / 2)),
             withAttributes: attributes
         )
     }
 }
 
-private final class HoldDangerButton: DestructiveButton {
-    private static let holdDuration: Double = 1.2
+private final class HoldDangerButton: PillActionButton {
+    private static let holdDuration: Double = 1.05
     private static let frameInterval: TimeInterval = 1.0 / 60.0
     private static let retractionDuration: Double = 0.22
     private static let initialProgress: CGFloat = 0.03
-    private static let holdTitle = "长按以确认"
+    private static let holdTitle = "继续按住以清空"
     private static let holdTitleAttributes: [NSAttributedString.Key: Any] = [
-        .font: NSFont.systemFont(ofSize: 11, weight: .medium),
+        .font: NSFont.systemFont(ofSize: 12, weight: .medium),
         .foregroundColor: NSColor.systemRed
     ]
     private static let filledTitleAttributes: [NSAttributedString.Key: Any] = [
-        .font: NSFont.systemFont(ofSize: 11, weight: .medium),
+        .font: NSFont.systemFont(ofSize: 12, weight: .medium),
         .foregroundColor: NSColor.white
     ]
 
@@ -273,7 +342,6 @@ private final class HoldDangerButton: DestructiveButton {
 
                 if holdProgress >= 1 {
                     didTrigger = true
-                    // Draw confirmation before requesting application termination.
                     trackingWindow.displayIfNeeded()
                     hasConfirmation = true
                     sendAction(action, to: target)
@@ -318,17 +386,50 @@ private final class HoldDangerButton: DestructiveButton {
     }
 
     override func draw(_ dirtyRect: NSRect) {
+        let buttonRect = bounds.insetBy(dx: 0.5, dy: 0.5)
+        let path = NSBezierPath(roundedRect: buttonRect, xRadius: 8, yRadius: 8)
+
         guard holdProgress > 0 else {
-            super.draw(dirtyRect)
+            // Calm neutral at rest; softly hints danger only on hover.
+            let fillColor: NSColor
+            let strokeColor: NSColor
+            let textColor: NSColor
+            if !isEnabled {
+                fillColor = NSColor.labelColor.withAlphaComponent(0.03)
+                strokeColor = NSColor.labelColor.withAlphaComponent(0.06)
+                textColor = NSColor.tertiaryLabelColor
+            } else if isHovered {
+                fillColor = NSColor.systemRed.withAlphaComponent(0.10)
+                strokeColor = NSColor.systemRed.withAlphaComponent(0.28)
+                textColor = NSColor.systemRed
+            } else {
+                fillColor = NSColor.labelColor.withAlphaComponent(0.055)
+                strokeColor = NSColor.labelColor.withAlphaComponent(0.10)
+                textColor = NSColor.labelColor.withAlphaComponent(0.85)
+            }
+
+            fillColor.setFill()
+            path.fill()
+            strokeColor.setStroke()
+            path.lineWidth = 1
+            path.stroke()
+
+            let attributes: [NSAttributedString.Key: Any] = [
+                .font: font ?? NSFont.systemFont(ofSize: 12, weight: .medium),
+                .foregroundColor: textColor
+            ]
+            let text = title as NSString
+            let size = text.size(withAttributes: attributes)
+            text.draw(
+                at: NSPoint(x: round(bounds.midX - size.width / 2), y: round(bounds.midY - size.height / 2)),
+                withAttributes: attributes
+            )
             return
         }
 
-        let buttonRect = bounds.insetBy(dx: 0.5, dy: 0.5)
-        let path = NSBezierPath(roundedRect: buttonRect, xRadius: 6, yRadius: 6)
-
-        NSColor.systemRed.withAlphaComponent(0.14).setFill()
+        NSColor.systemRed.withAlphaComponent(0.12).setFill()
         path.fill()
-        NSColor.systemRed.withAlphaComponent(0.38).setStroke()
+        NSColor.systemRed.withAlphaComponent(0.35).setStroke()
         path.lineWidth = 1
         path.stroke()
 
@@ -347,21 +448,15 @@ private final class HoldDangerButton: DestructiveButton {
         let title = Self.holdTitle as NSString
         let size = title.size(withAttributes: Self.holdTitleAttributes)
         let titlePoint = NSPoint(
-            x: bounds.midX - size.width / 2,
-            y: bounds.midY - size.height / 2
+            x: round(bounds.midX - size.width / 2),
+            y: round(bounds.midY - size.height / 2)
         )
-        title.draw(
-            at: titlePoint,
-            withAttributes: Self.holdTitleAttributes
-        )
+        title.draw(at: titlePoint, withAttributes: Self.holdTitleAttributes)
 
         NSGraphicsContext.saveGraphicsState()
         path.addClip()
         NSBezierPath(rect: progressRect).addClip()
-        title.draw(
-            at: titlePoint,
-            withAttributes: Self.filledTitleAttributes
-        )
+        title.draw(at: titlePoint, withAttributes: Self.filledTitleAttributes)
         NSGraphicsContext.restoreGraphicsState()
     }
 
@@ -495,11 +590,17 @@ private enum RunningAppWindowCloser {
 }
 
 final class AppListView: NSView {
+    private enum InlineAction: Equatable {
+        case shield
+        case quit
+    }
+
     private struct Row {
         var frame: NSRect
         let pid: pid_t
         let icon: NSImage?
         let name: String
+        let memoryBytes: UInt64
         let memoryText: String
         let bundleIdentifier: String?
         let isSafe: Bool
@@ -509,10 +610,18 @@ final class AppListView: NSView {
 
     private var rows: [Row] = []
     private var departingRows: [Row] = []
+    private var quittingPIDs = Set<pid_t>()
     private var listAnimationTimer: Timer?
     private var safeHeaderOpacity: CGFloat = 1
     private var emptyStateOpacity: CGFloat = 1
     private var safeHeaderFrame: NSRect?
+    private var hasNormalRows = false
+
+    private var hoveredRowIdx: Int?
+    private var hoveredAction: InlineAction?
+    private var isCancelSelectionHovered = false
+    private var hoverTrackingArea: NSTrackingArea?
+
     private var anchorIdx: Int?
     private var dragStartIdx: Int?
     private var dragLastIdx: Int?
@@ -520,57 +629,112 @@ final class AppListView: NSView {
     private var dragDidMove = false
     private var dragDirection = 0
     private var dragTargetSelected = false
+
     private var runningAppsTimer: Timer?
-    private let safeZoneButton = NSButton()
-    private let quitButton = DestructiveButton()
+    private let safeZoneButton = PillActionButton()
+    private let quitButton = PillActionButton()
     private let quitAllButton = HoldDangerButton()
 
-    private let margin: CGFloat = 12
-    private let contentWidth: CGFloat = 196
-    private let rowHeight: CGFloat = 18
+    // Layout geometry
+    private let panelWidth: CGFloat = 276
+    private let margin: CGFloat = 14
+    private var contentWidth: CGFloat { panelWidth - margin * 2 }
+    private let headerY: CGFloat = 10
+    private let headerHeight: CGFloat = 20
+    private let headerBottomGap: CGFloat = 8
+    private let rowHeight: CGFloat = 30
     private let rowSpacing: CGFloat = 2
-    private let sectionSpacing: CGFloat = 8
-    private let sectionHeaderHeight: CGFloat = 15
-    private let memLabelWidth: CGFloat = 56
-    private let titleHeight: CGFloat = 16
-    private let titleY: CGFloat = 8
-    private let checkboxSize: CGFloat = 12
-    private let iconSize: CGFloat = 16
-    private let iconGap: CGFloat = 4
-    private let buttonHeight: CGFloat = 26
-    private let clearButtonHeight: CGFloat = 32
-    private let buttonGap: CGFloat = 6
+    private let rowHorizontalBleed: CGFloat = 6
+    private let sectionSpacing: CGFloat = 12
+    private let sectionHeaderHeight: CGFloat = 16
+    private let iconSize: CGFloat = 20
+    private let iconNameGap: CGFloat = 9
+    private let inlineButtonSize: CGFloat = 22
+    private let inlineButtonGap: CGFloat = 4
+    private let actionBarHeight: CGFloat = 34
+    private let actionBarTopGap: CGFloat = 12
+    private let bottomPadding: CGFloat = 10
+    private let buttonGap: CGFloat = 8
 
+    // Typography
     private let titleAttributes: [NSAttributedString.Key: Any] = [
         .font: NSFont.systemFont(ofSize: 13, weight: .semibold),
         .foregroundColor: NSColor.labelColor
     ]
-    private let nameAttributes: [NSAttributedString.Key: Any] = [
-        .font: NSFont.systemFont(ofSize: 12),
-        .foregroundColor: NSColor.labelColor
+    private let headerMetaAttributes: [NSAttributedString.Key: Any] = [
+        .font: NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular),
+        .foregroundColor: NSColor.tertiaryLabelColor
     ]
+    private let cancelLinkAttributes: [NSAttributedString.Key: Any] = [
+        .font: NSFont.systemFont(ofSize: 11, weight: .medium),
+        .foregroundColor: NSColor.controlAccentColor
+    ]
+    private let nameAttributes: [NSAttributedString.Key: Any]
+    private let safeNameAttributes: [NSAttributedString.Key: Any]
     private let memoryAttributes: [NSAttributedString.Key: Any] = [
-        .font: NSFont.monospacedSystemFont(ofSize: 11, weight: .regular),
+        .font: NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .regular),
         .foregroundColor: NSColor.secondaryLabelColor
     ]
-    private let secondaryAttributes: [NSAttributedString.Key: Any] = [
+    private let safeMemoryAttributes: [NSAttributedString.Key: Any] = [
+        .font: NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .regular),
+        .foregroundColor: NSColor.tertiaryLabelColor
+    ]
+    private let sectionHeaderAttributes: [NSAttributedString.Key: Any] = [
         .font: NSFont.systemFont(ofSize: 11, weight: .medium),
         .foregroundColor: NSColor.tertiaryLabelColor
     ]
+    private let emptyStateAttributes: [NSAttributedString.Key: Any] = [
+        .font: NSFont.systemFont(ofSize: 12, weight: .regular),
+        .foregroundColor: NSColor.tertiaryLabelColor
+    ]
+
+    // Symbols
+    private let quitSymbol = SymbolCache.image(named: "xmark", pointSize: 10.5, weight: .semibold)
+    private let shieldAddSymbol = SymbolCache.image(named: "shield", pointSize: 11.5, weight: .medium)
+    private let shieldRemoveSymbol = SymbolCache.image(named: "shield.slash", pointSize: 11.5, weight: .medium)
+    private let shieldHeaderSymbol = SymbolCache.image(named: "shield.fill", pointSize: 9.5, weight: .medium)
+    private let checkSymbol = SymbolCache.image(named: "checkmark", pointSize: 9.5, weight: .bold)
 
     override var isFlipped: Bool { true }
 
     init() {
-        super.init(frame: NSRect(x: 0, y: 0, width: 220, height: 60))
-        configureButton(safeZoneButton, action: #selector(toggleSelectedSafeZone))
-        configureButton(quitButton, action: #selector(quitSelected))
-        configureButton(quitAllButton, action: #selector(quitAllButtonPressed))
-        quitButton.title = "退出应用"
-        quitAllButton.title = "清空工作区"
-        quitAllButton.isProminent = true
+        let truncatingStyle = NSMutableParagraphStyle()
+        truncatingStyle.lineBreakMode = .byTruncatingTail
+        nameAttributes = [
+            .font: NSFont.systemFont(ofSize: 13, weight: .regular),
+            .foregroundColor: NSColor.labelColor,
+            .paragraphStyle: truncatingStyle
+        ]
+        safeNameAttributes = [
+            .font: NSFont.systemFont(ofSize: 13, weight: .regular),
+            .foregroundColor: NSColor.secondaryLabelColor,
+            .paragraphStyle: truncatingStyle
+        ]
+
+        super.init(frame: NSRect(x: 0, y: 0, width: panelWidth, height: 100))
+
+        configureButton(safeZoneButton, tone: .neutral, action: #selector(toggleSelectedSafeZone))
+        configureButton(quitButton, tone: .destructive, action: #selector(quitSelected))
+        configureButton(quitAllButton, tone: .neutral, action: #selector(quitAllButtonPressed))
+        quitAllButton.title = "长按清空工作区"
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let hoverTrackingArea {
+            removeTrackingArea(hoverTrackingArea)
+        }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .mouseMoved, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        hoverTrackingArea = area
+    }
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
@@ -580,8 +744,11 @@ final class AppListView: NSView {
             listAnimationTimer?.invalidate()
             listAnimationTimer = nil
             departingRows.removeAll()
+            hoveredRowIdx = nil
+            hoveredAction = nil
+            isCancelSelectionHovered = false
+            return
         }
-        guard window != nil else { return }
 
         let timer = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in
             self?.refreshIfRunningAppsChanged()
@@ -598,15 +765,15 @@ final class AppListView: NSView {
 
     private func refreshIfRunningAppsChanged() {
         let runningPIDs = Set(AppListSection.runningApplications().map(\.processIdentifier))
+        quittingPIDs.formIntersection(runningPIDs)
         guard runningPIDs != Set(rows.map(\.pid)) else { return }
         refresh()
     }
 
-    private func configureButton(_ button: NSButton, action: Selector) {
-        button.bezelStyle = .flexiblePush
-        button.borderShape = .roundedRectangle
-        button.controlSize = .small
-        button.font = .systemFont(ofSize: 11, weight: .medium)
+    private func configureButton(_ button: PillActionButton, tone: PillActionButton.Tone, action: Selector) {
+        button.isBordered = false
+        button.tone = tone
+        button.font = .systemFont(ofSize: 12, weight: .medium)
         button.target = self
         button.action = action
         button.isEnabled = false
@@ -635,6 +802,7 @@ final class AppListView: NSView {
             emptyStateOpacity = 1
             layoutButtons()
         }
+        syncHoverWithCurrentMouse()
         needsDisplay = true
     }
 
@@ -645,13 +813,11 @@ final class AppListView: NSView {
         let targetPIDs = Set(targets.map(\.pid))
         let starts = Dictionary(uniqueKeysWithValues: previousRows.map { ($0.pid, $0) })
         let removed = previousRows.filter { !targetPIDs.contains($0.pid) } + departingRows
-        // Derive the old content edge from the view height so a removed last row
-        // also animates the buttons and menu height instead of snapping them.
-        let targetBottom = targets.last?.frame.maxY ?? (titleY + titleHeight + 6 + rowHeight)
-        let previousBottom = previousHeight - (10 + buttonHeight + buttonGap + clearButtonHeight + 10)
+        let targetBottom = targets.last?.frame.maxY ?? (headerY + headerHeight + headerBottomGap + rowHeight)
+        let previousBottom = previousHeight - (actionBarTopGap + actionBarHeight + bottomPadding)
         let startedAt = ProcessInfo.processInfo.systemUptime
-        let fadeDuration = removed.isEmpty && !(previousHeader != nil && targetHeader == nil) ? 0.0 : 0.10
-        let movementDuration = 0.20
+        let fadeDuration = removed.isEmpty && !(previousHeader != nil && targetHeader == nil) ? 0.0 : 0.11
+        let movementDuration = 0.22
 
         func render(fade: CGFloat, movement progress: CGFloat, in view: AppListView) {
             view.rows = targets.map { target in
@@ -663,13 +829,12 @@ final class AppListView: NSView {
                     row.frame.origin.y += 6 * (1 - progress)
                     row.opacity = progress
                 }
-                // Selection can change while the animation is running.
                 row.isSelected = view.rows.first(where: { $0.pid == target.pid })?.isSelected ?? target.isSelected
                 return row
             }
             view.departingRows = removed.map { source in
                 var row = source
-                row.frame.origin.x += 8 * fade
+                row.frame.origin.x += 10 * fade
                 row.opacity *= 1 - fade
                 return row
             }
@@ -690,8 +855,6 @@ final class AppListView: NSView {
             view.needsDisplay = true
         }
 
-        // Finish fading removed content before closing its space. Otherwise
-        // the safe section and buttons travel through rows that are still visible.
         render(fade: 0, movement: 0, in: self)
         let timer = Timer(timeInterval: 1.0 / 60.0, repeats: true) { [weak self] timer in
             guard let self else {
@@ -706,6 +869,7 @@ final class AppListView: NSView {
                 timer.invalidate()
                 self.listAnimationTimer = nil
                 self.departingRows.removeAll()
+                self.syncHoverWithCurrentMouse()
             }
         }
         listAnimationTimer = timer
@@ -722,6 +886,7 @@ final class AppListView: NSView {
         dragStartPoint = nil
         dragDidMove = false
         dragDirection = 0
+
         let safeIDs = SafeAppPrefs.bundleIDs()
         var normal: [RunningAppInfo] = []
         var safe: [RunningAppInfo] = []
@@ -736,13 +901,20 @@ final class AppListView: NSView {
             }
         }
 
-        var y = titleY + titleHeight + 6
-        appendRows(normal, isSafe: false, selectedPIDs: selectedPIDs, y: &y)
+        hasNormalRows = !normal.isEmpty
+        var y = headerY + headerHeight + headerBottomGap
+
+        if !normal.isEmpty {
+            appendRows(normal, isSafe: false, selectedPIDs: selectedPIDs, y: &y)
+        } else if !safe.isEmpty {
+            // Leave room for the quiet "工作区已清空" note above Safe Zone.
+            y += rowHeight + rowSpacing
+        }
 
         if !safe.isEmpty {
-            if !normal.isEmpty { y += sectionSpacing - rowSpacing }
+            y += sectionSpacing - rowSpacing
             safeHeaderFrame = NSRect(x: margin, y: y, width: contentWidth, height: sectionHeaderHeight)
-            y += sectionHeaderHeight + 4
+            y += sectionHeaderHeight + 6
             appendRows(safe, isSafe: true, selectedPIDs: selectedPIDs, y: &y)
         }
 
@@ -750,23 +922,30 @@ final class AppListView: NSView {
     }
 
     private func layoutButtons(contentBottom: CGFloat? = nil) {
-        let contentBottom = contentBottom ?? rows.last?.frame.maxY ?? (titleY + titleHeight + 6 + rowHeight)
-        let actionY = contentBottom + 10
-        let actionWidth = (contentWidth - buttonGap) / 2
-        safeZoneButton.frame = NSRect(x: margin, y: actionY, width: actionWidth, height: buttonHeight)
-        quitButton.frame = NSRect(x: margin + actionWidth + buttonGap, y: actionY, width: actionWidth, height: buttonHeight)
-        let clearY = actionY + buttonHeight + buttonGap
-        quitAllButton.frame = NSRect(x: margin, y: clearY, width: contentWidth, height: clearButtonHeight)
-        setFrameSize(NSSize(width: margin * 2 + contentWidth, height: clearY + clearButtonHeight + 10))
+        let contentBottom = contentBottom ?? rows.last?.frame.maxY ?? (headerY + headerHeight + headerBottomGap + rowHeight)
+        let barY = contentBottom + actionBarTopGap
+        let halfWidth = (contentWidth - buttonGap) / 2
+
+        safeZoneButton.frame = NSRect(x: margin, y: barY, width: halfWidth, height: actionBarHeight)
+        quitButton.frame = NSRect(x: margin + halfWidth + buttonGap, y: barY, width: halfWidth, height: actionBarHeight)
+        quitAllButton.frame = NSRect(x: margin, y: barY, width: contentWidth, height: actionBarHeight)
+
+        setFrameSize(NSSize(width: panelWidth, height: barY + actionBarHeight + bottomPadding))
     }
 
     private func appendRows(_ infos: [RunningAppInfo], isSafe: Bool, selectedPIDs: Set<pid_t>, y: inout CGFloat) {
         for info in infos {
             rows.append(Row(
-                frame: NSRect(x: margin, y: y, width: contentWidth, height: rowHeight),
+                frame: NSRect(
+                    x: margin - rowHorizontalBleed,
+                    y: y,
+                    width: contentWidth + rowHorizontalBleed * 2,
+                    height: rowHeight
+                ),
                 pid: info.pid,
-                icon: AppIcon.downsampled(for: info.bundleURL),
+                icon: AppIcon.rendered(for: info.bundleURL),
                 name: info.name,
+                memoryBytes: info.memoryBytes,
                 memoryText: info.memoryText,
                 bundleIdentifier: info.bundleIdentifier,
                 isSafe: isSafe,
@@ -776,19 +955,66 @@ final class AppListView: NSView {
         }
     }
 
+    // MARK: - Inline Action Geometry
+
+    private func quitActionRect(for row: Row) -> NSRect {
+        NSRect(
+            x: row.frame.maxX - rowHorizontalBleed - inlineButtonSize,
+            y: round(row.frame.midY - inlineButtonSize / 2),
+            width: inlineButtonSize,
+            height: inlineButtonSize
+        )
+    }
+
+    private func shieldActionRect(for row: Row) -> NSRect {
+        let rightEdge = row.isSafe
+            ? row.frame.maxX - rowHorizontalBleed
+            : quitActionRect(for: row).minX - inlineButtonGap
+        return NSRect(
+            x: rightEdge - inlineButtonSize,
+            y: round(row.frame.midY - inlineButtonSize / 2),
+            width: inlineButtonSize,
+            height: inlineButtonSize
+        )
+    }
+
+    private func cancelSelectionRect() -> NSRect {
+        let text = "取消" as NSString
+        let size = text.size(withAttributes: cancelLinkAttributes)
+        return NSRect(
+            x: margin + contentWidth - size.width - 6,
+            y: headerY - 1,
+            width: size.width + 8,
+            height: headerHeight + 2
+        )
+    }
+
+    private func inlineAction(at point: NSPoint, in row: Row) -> InlineAction? {
+        guard !hasSelection else { return nil }
+        if !row.isSafe, quitActionRect(for: row).contains(point) {
+            return .quit
+        }
+        if row.bundleIdentifier != nil, shieldActionRect(for: row).contains(point) {
+            return .shield
+        }
+        return nil
+    }
+
+    // MARK: - Drawing
+
     override func draw(_ dirtyRect: NSRect) {
         super.draw(dirtyRect)
-        ("工作区" as NSString).draw(
-            in: NSRect(x: margin, y: titleY, width: contentWidth, height: titleHeight),
-            withAttributes: titleAttributes
-        )
+        drawHeader()
 
-        if rows.isEmpty {
+        if !hasNormalRows {
             NSGraphicsContext.saveGraphicsState()
             NSGraphicsContext.current?.cgContext.setAlpha(emptyStateOpacity)
-            ("（无其他应用）" as NSString).draw(
-                in: NSRect(x: margin, y: titleY + titleHeight + 6, width: contentWidth, height: rowHeight),
-                withAttributes: secondaryAttributes
+            let emptyY = headerY + headerHeight + headerBottomGap
+            let emptyText = "工作区已清空" as NSString
+            let size = emptyText.size(withAttributes: emptyStateAttributes)
+            emptyText.draw(
+                at: NSPoint(x: margin, y: round(emptyY + (rowHeight - size.height) / 2)),
+                withAttributes: emptyStateAttributes
             )
             NSGraphicsContext.restoreGraphicsState()
         }
@@ -796,47 +1022,105 @@ final class AppListView: NSView {
         if let frame = safeHeaderFrame {
             NSGraphicsContext.saveGraphicsState()
             NSGraphicsContext.current?.cgContext.setAlpha(safeHeaderOpacity)
-            ("安全区" as NSString).draw(in: frame, withAttributes: secondaryAttributes)
-            NSColor.separatorColor.setFill()
-            NSRect(x: margin + 48, y: frame.midY, width: contentWidth - 48, height: 1).fill()
+            var textX = frame.minX
+            if let symbol = shieldHeaderSymbol {
+                let symbolRect = NSRect(
+                    x: frame.minX,
+                    y: round(frame.midY - symbol.size.height / 2),
+                    width: symbol.size.width,
+                    height: symbol.size.height
+                )
+                drawTintedSymbol(symbol, in: symbolRect, color: NSColor.tertiaryLabelColor)
+                textX = symbolRect.maxX + 4
+            }
+            let title = "安全区" as NSString
+            let titleSize = title.size(withAttributes: sectionHeaderAttributes)
+            title.draw(
+                at: NSPoint(x: textX, y: round(frame.midY - titleSize.height / 2)),
+                withAttributes: sectionHeaderAttributes
+            )
             NSGraphicsContext.restoreGraphicsState()
         }
 
-        for row in departingRows + rows where dirtyRect.intersects(row.frame) {
-            drawRow(row)
+        for row in departingRows where dirtyRect.intersects(row.frame) {
+            drawRow(row, isHovered: false, hoveredAction: nil)
+        }
+        for (index, row) in rows.enumerated() where dirtyRect.intersects(row.frame) {
+            let isRowHovered = hoveredRowIdx == index
+            drawRow(row, isHovered: isRowHovered, hoveredAction: isRowHovered ? hoveredAction : nil)
         }
     }
 
-    private func drawRow(_ row: Row) {
+    private func drawHeader() {
+        let title = "工作区" as NSString
+        let titleSize = title.size(withAttributes: titleAttributes)
+        title.draw(
+            at: NSPoint(x: margin, y: round(headerY + (headerHeight - titleSize.height) / 2)),
+            withAttributes: titleAttributes
+        )
+
+        if hasSelection {
+            let cancelRect = cancelSelectionRect()
+            if isCancelSelectionHovered {
+                NSColor.controlAccentColor.withAlphaComponent(0.10).setFill()
+                NSBezierPath(roundedRect: cancelRect, xRadius: 5, yRadius: 5).fill()
+            }
+            let cancelText = "取消" as NSString
+            let cancelSize = cancelText.size(withAttributes: cancelLinkAttributes)
+            cancelText.draw(
+                at: NSPoint(
+                    x: round(cancelRect.midX - cancelSize.width / 2),
+                    y: round(headerY + (headerHeight - cancelSize.height) / 2)
+                ),
+                withAttributes: cancelLinkAttributes
+            )
+
+            let countText = "已选 \(selectedRows.count) 项" as NSString
+            let countSize = countText.size(withAttributes: headerMetaAttributes)
+            countText.draw(
+                at: NSPoint(
+                    x: cancelRect.minX - countSize.width - 8,
+                    y: round(headerY + (headerHeight - countSize.height) / 2)
+                ),
+                withAttributes: headerMetaAttributes
+            )
+        } else {
+            let normalRows = rows.filter { !$0.isSafe }
+            guard !normalRows.isEmpty else { return }
+            let totalBytes = normalRows.reduce(UInt64(0)) { $0 &+ $1.memoryBytes }
+            let summary = "\(normalRows.count) 个应用 · \(RunningAppInfo.formatBytes(totalBytes))" as NSString
+            let summarySize = summary.size(withAttributes: headerMetaAttributes)
+            summary.draw(
+                at: NSPoint(
+                    x: margin + contentWidth - summarySize.width,
+                    y: round(headerY + (headerHeight - summarySize.height) / 2)
+                ),
+                withAttributes: headerMetaAttributes
+            )
+        }
+    }
+
+    private func drawRow(_ row: Row, isHovered: Bool, hoveredAction: InlineAction?) {
         NSGraphicsContext.saveGraphicsState()
         defer { NSGraphicsContext.restoreGraphicsState() }
-        NSGraphicsContext.current?.cgContext.setAlpha(row.opacity)
-        let checkboxRect = NSRect(
-            x: row.frame.minX + 1,
-            y: row.frame.midY - checkboxSize / 2,
-            width: checkboxSize,
-            height: checkboxSize
-        )
-        let checkbox = NSBezierPath(roundedRect: checkboxRect, xRadius: 2.5, yRadius: 2.5)
+
+        let effectiveAlpha = quittingPIDs.contains(row.pid) ? row.opacity * 0.45 : row.opacity
+        NSGraphicsContext.current?.cgContext.setAlpha(effectiveAlpha)
+
+        // Row capsule background
         if row.isSelected {
-            NSColor.controlAccentColor.setFill()
-            checkbox.fill()
-            NSColor.white.setStroke()
-            let tick = NSBezierPath()
-            tick.lineWidth = 1.5
-            tick.move(to: NSPoint(x: checkboxRect.minX + 2.5, y: checkboxRect.midY))
-            tick.line(to: NSPoint(x: checkboxRect.minX + 5, y: checkboxRect.maxY - 2.5))
-            tick.line(to: NSPoint(x: checkboxRect.maxX - 2, y: checkboxRect.minY + 2.5))
-            tick.stroke()
-        } else {
-            NSColor.separatorColor.setStroke()
-            checkbox.lineWidth = 1
-            checkbox.stroke()
+            let alpha: CGFloat = isHovered ? 0.18 : 0.13
+            NSColor.controlAccentColor.withAlphaComponent(alpha).setFill()
+            NSBezierPath(roundedRect: row.frame, xRadius: 7, yRadius: 7).fill()
+        } else if isHovered {
+            NSColor.labelColor.withAlphaComponent(0.06).setFill()
+            NSBezierPath(roundedRect: row.frame, xRadius: 7, yRadius: 7).fill()
         }
 
+        // App icon (locked horizontal axis regardless of selection or hover)
         let iconRect = NSRect(
-            x: checkboxRect.maxX + 6,
-            y: row.frame.midY - iconSize / 2,
+            x: margin,
+            y: round(row.frame.midY - iconSize / 2),
             width: iconSize,
             height: iconSize
         )
@@ -844,31 +1128,213 @@ final class AppListView: NSView {
             in: iconRect,
             from: NSRect(origin: .zero, size: AppIcon.size),
             operation: .sourceOver,
-            fraction: row.opacity,
+            fraction: 1,
             respectFlipped: true,
             hints: nil
         )
 
-        let nameX = iconRect.maxX + iconGap
-        let memoryX = row.frame.maxX - memLabelWidth
+        let nameX = iconRect.maxX + iconNameGap
+        let showInlineActions = isHovered && !hasSelection
+        let trailingRightEdge: CGFloat
+
+        if showInlineActions {
+            var leftMostButton = row.frame.maxX - rowHorizontalBleed
+            if !row.isSafe {
+                let quitRect = quitActionRect(for: row)
+                drawInlineActionButton(
+                    symbol: quitSymbol,
+                    in: quitRect,
+                    isHovered: hoveredAction == .quit,
+                    isDestructive: true
+                )
+                leftMostButton = quitRect.minX
+            }
+            if row.bundleIdentifier != nil {
+                let shieldRect = shieldActionRect(for: row)
+                drawInlineActionButton(
+                    symbol: row.isSafe ? shieldRemoveSymbol : shieldAddSymbol,
+                    in: shieldRect,
+                    isHovered: hoveredAction == .shield,
+                    isDestructive: false
+                )
+                leftMostButton = shieldRect.minX
+            }
+            trailingRightEdge = leftMostButton - 8
+        } else if row.isSelected {
+            let badgeSize: CGFloat = 16
+            let badgeRect = NSRect(
+                x: row.frame.maxX - rowHorizontalBleed - badgeSize,
+                y: round(row.frame.midY - badgeSize / 2),
+                width: badgeSize,
+                height: badgeSize
+            )
+            NSColor.controlAccentColor.setFill()
+            NSBezierPath(ovalIn: badgeRect).fill()
+            if let check = checkSymbol {
+                let checkRect = NSRect(
+                    x: round(badgeRect.midX - check.size.width / 2),
+                    y: round(badgeRect.midY - check.size.height / 2),
+                    width: check.size.width,
+                    height: check.size.height
+                )
+                drawTintedSymbol(check, in: checkRect, color: .white)
+            }
+
+            let memAttrs = row.isSafe ? safeMemoryAttributes : memoryAttributes
+            let memSize = (row.memoryText as NSString).size(withAttributes: memAttrs)
+            let memX = badgeRect.minX - 8 - memSize.width
+            (row.memoryText as NSString).draw(
+                at: NSPoint(x: memX, y: round(row.frame.midY - memSize.height / 2)),
+                withAttributes: memAttrs
+            )
+            trailingRightEdge = memX - 8
+        } else {
+            let memAttrs = row.isSafe ? safeMemoryAttributes : memoryAttributes
+            let memSize = (row.memoryText as NSString).size(withAttributes: memAttrs)
+            let memX = row.frame.maxX - rowHorizontalBleed - memSize.width
+            (row.memoryText as NSString).draw(
+                at: NSPoint(x: memX, y: round(row.frame.midY - memSize.height / 2)),
+                withAttributes: memAttrs
+            )
+            trailingRightEdge = memX - 8
+        }
+
+        let titleAttrs = row.isSafe ? safeNameAttributes : nameAttributes
+        let nameWidth = max(trailingRightEdge - nameX, 20)
+        let singleLineHeight = ("Ag" as NSString).size(withAttributes: titleAttrs).height
         (row.name as NSString).draw(
-            in: NSRect(x: nameX, y: row.frame.minY + 1, width: memoryX - nameX - 5, height: rowHeight),
-            withAttributes: nameAttributes
-        )
-        let memorySize = (row.memoryText as NSString).size(withAttributes: memoryAttributes)
-        (row.memoryText as NSString).draw(
-            at: NSPoint(x: row.frame.maxX - memorySize.width, y: row.frame.minY + 2),
-            withAttributes: memoryAttributes
+            in: NSRect(
+                x: nameX,
+                y: round(row.frame.midY - singleLineHeight / 2),
+                width: nameWidth,
+                height: singleLineHeight
+            ),
+            withAttributes: titleAttrs
         )
     }
 
+    private func drawInlineActionButton(symbol: NSImage?, in rect: NSRect, isHovered: Bool, isDestructive: Bool) {
+        let bgColor: NSColor
+        let fgColor: NSColor
+        if isDestructive {
+            bgColor = isHovered
+                ? NSColor.systemRed.withAlphaComponent(0.18)
+                : NSColor.labelColor.withAlphaComponent(0.06)
+            fgColor = isHovered ? NSColor.systemRed : NSColor.secondaryLabelColor
+        } else {
+            bgColor = isHovered
+                ? NSColor.labelColor.withAlphaComponent(0.13)
+                : NSColor.labelColor.withAlphaComponent(0.06)
+            fgColor = isHovered ? NSColor.labelColor : NSColor.secondaryLabelColor
+        }
+
+        bgColor.setFill()
+        NSBezierPath(roundedRect: rect, xRadius: 6, yRadius: 6).fill()
+
+        guard let symbol else { return }
+        let symbolRect = NSRect(
+            x: round(rect.midX - symbol.size.width / 2),
+            y: round(rect.midY - symbol.size.height / 2),
+            width: symbol.size.width,
+            height: symbol.size.height
+        )
+        drawTintedSymbol(symbol, in: symbolRect, color: fgColor)
+    }
+
+    private func drawTintedSymbol(_ symbol: NSImage, in rect: NSRect, color: NSColor) {
+        guard let tinted = symbol.copy() as? NSImage else { return }
+        tinted.isTemplate = false
+        let rendered = NSImage(size: rect.size, flipped: true) { bounds in
+            tinted.draw(in: bounds)
+            color.setFill()
+            bounds.fill(using: .sourceAtop)
+            return true
+        }
+        rendered.draw(
+            in: rect,
+            from: .zero,
+            operation: .sourceOver,
+            fraction: 1,
+            respectFlipped: true,
+            hints: nil
+        )
+    }
+
+    // MARK: - Hover & Mouse Interaction
+
+    override func mouseMoved(with event: NSEvent) {
+        updateHover(at: convert(event.locationInWindow, from: nil))
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        if hoveredRowIdx != nil || hoveredAction != nil || isCancelSelectionHovered {
+            hoveredRowIdx = nil
+            hoveredAction = nil
+            isCancelSelectionHovered = false
+            needsDisplay = true
+        }
+    }
+
+    private func syncHoverWithCurrentMouse() {
+        guard let window else { return }
+        let screenPoint = NSEvent.mouseLocation
+        let windowPoint = window.convertPoint(fromScreen: screenPoint)
+        let localPoint = convert(windowPoint, from: nil)
+        if bounds.contains(localPoint) {
+            updateHover(at: localPoint)
+        } else if hoveredRowIdx != nil || hoveredAction != nil || isCancelSelectionHovered {
+            hoveredRowIdx = nil
+            hoveredAction = nil
+            isCancelSelectionHovered = false
+        }
+    }
+
+    private func updateHover(at point: NSPoint) {
+        let newCancelHovered = hasSelection && cancelSelectionRect().contains(point)
+        let newRowIdx = rows.firstIndex { $0.frame.contains(point) }
+        let newAction: InlineAction? = newRowIdx.flatMap { inlineAction(at: point, in: rows[$0]) }
+
+        if newRowIdx != hoveredRowIdx
+            || newAction != hoveredAction
+            || newCancelHovered != isCancelSelectionHovered {
+            hoveredRowIdx = newRowIdx
+            hoveredAction = newAction
+            isCancelSelectionHovered = newCancelHovered
+            needsDisplay = true
+        }
+    }
+
     override func mouseDown(with event: NSEvent) {
+        let point = convert(event.locationInWindow, from: nil)
+
+        if hasSelection, cancelSelectionRect().contains(point) {
+            clearSelection()
+            return
+        }
+
         if event.modifierFlags.contains(.control), toggleSafeZone(at: event.locationInWindow) {
             return
         }
 
-        dragStartPoint = convert(event.locationInWindow, from: nil)
-        dragStartIdx = rowIndex(at: event.locationInWindow)
+        if let idx = rows.firstIndex(where: { $0.frame.contains(point) }),
+           let action = inlineAction(at: point, in: rows[idx]) {
+            switch action {
+            case .quit:
+                let pid = rows[idx].pid
+                quittingPIDs.insert(pid)
+                needsDisplay = true
+                AppProcessTerminator.requestQuit(pid: pid)
+            case .shield:
+                if let bundleID = rows[idx].bundleIdentifier {
+                    SafeAppPrefs.setBundleIDs(SafeAppPrefs.bundleIDs().symmetricDifference([bundleID]))
+                    refresh()
+                }
+            }
+            return
+        }
+
+        dragStartPoint = point
+        dragStartIdx = rows.firstIndex { $0.frame.contains(point) }
         dragLastIdx = dragStartIdx
         dragDidMove = false
         dragDirection = 0
@@ -887,17 +1353,17 @@ final class AppListView: NSView {
             dragDidMove = true
             rows[start].isSelected = dragTargetSelected
             anchorIdx = start
+            hoveredAction = nil
             needsDisplay = true
             updateButtons()
         }
-        guard let current = rowIndex(at: event.locationInWindow),
+        guard let current = rows.firstIndex(where: { $0.frame.contains(point) }),
               let last = dragLastIdx, current != last else { return }
         let direction = current > last ? 1 : -1
         if dragDirection != 0, direction != dragDirection {
             dragTargetSelected.toggle()
         }
         dragDirection = direction
-        // Include the turning row so reversing also updates the stroke's endpoint.
         for index in min(last, current)...max(last, current) {
             rows[index].isSelected = dragTargetSelected
         }
@@ -925,6 +1391,7 @@ final class AppListView: NSView {
             rows[start].isSelected.toggle()
             anchorIdx = start
         }
+        syncHoverWithCurrentMouse()
         needsDisplay = true
         updateButtons()
     }
@@ -934,19 +1401,28 @@ final class AppListView: NSView {
         super.rightMouseDown(with: event)
     }
 
-    private func rowIndex(at location: NSPoint) -> Int? {
-        let point = convert(location, from: nil)
-        return rows.firstIndex { $0.frame.contains(point) }
-    }
-
     private func toggleSafeZone(at location: NSPoint) -> Bool {
-        guard let index = rowIndex(at: location), let bundleID = rows[index].bundleIdentifier else { return false }
+        let point = convert(location, from: nil)
+        guard let index = rows.firstIndex(where: { $0.frame.contains(point) }),
+              let bundleID = rows[index].bundleIdentifier else { return false }
         SafeAppPrefs.setBundleIDs(SafeAppPrefs.bundleIDs().symmetricDifference([bundleID]))
         refresh()
         return true
     }
 
+    private func clearSelection() {
+        for index in rows.indices {
+            rows[index].isSelected = false
+        }
+        anchorIdx = nil
+        isCancelSelectionHovered = false
+        updateButtons()
+        syncHoverWithCurrentMouse()
+        needsDisplay = true
+    }
+
     private var selectedRows: [Row] { rows.filter(\.isSelected) }
+    private var hasSelection: Bool { rows.contains(where: \.isSelected) }
 
     private var canQuitSelected: Bool {
         let selected = selectedRows
@@ -959,27 +1435,39 @@ final class AppListView: NSView {
     }
 
     private func updateButtons() {
-        let eligible = selectedRows.filter { $0.bundleIdentifier != nil }
-        if eligible.isEmpty {
-            safeZoneButton.title = "安全区"
-        } else if eligible.allSatisfy(\.isSafe) {
-            safeZoneButton.title = "移出安全区"
-        } else if eligible.allSatisfy({ !$0.isSafe }) {
-            safeZoneButton.title = "移入安全区"
+        let selected = selectedRows
+        let inSelectionMode = !selected.isEmpty
+
+        safeZoneButton.isHidden = !inSelectionMode
+        quitButton.isHidden = !inSelectionMode
+        quitAllButton.isHidden = inSelectionMode
+
+        if inSelectionMode {
+            let eligible = selected.filter { $0.bundleIdentifier != nil }
+            if eligible.allSatisfy(\.isSafe) {
+                safeZoneButton.title = "移出安全区"
+            } else if eligible.allSatisfy({ !$0.isSafe }) {
+                safeZoneButton.title = "移入安全区"
+            } else {
+                safeZoneButton.title = "切换安全区"
+            }
+            safeZoneButton.isEnabled = !eligible.isEmpty
+            quitButton.title = "退出 (\(selected.count))"
+            quitButton.isEnabled = canQuitSelected
         } else {
-            safeZoneButton.title = "切换安全区"
+            quitAllButton.isEnabled = canClearWorkspace
+            quitAllButton.title = canClearWorkspace ? "长按清空工作区" : "工作区已清空"
         }
-        safeZoneButton.isEnabled = !eligible.isEmpty
-        quitButton.isEnabled = canQuitSelected
-        quitAllButton.isEnabled = canClearWorkspace
     }
 
     @objc private func quitSelected() {
         guard canQuitSelected else { return }
         let pids = rows.lazy.filter(\.isSelected).map(\.pid)
         for pid in pids {
+            quittingPIDs.insert(pid)
             AppProcessTerminator.requestQuit(pid: pid)
         }
+        clearSelection()
     }
 
     @objc private func quitAllButtonPressed() {
@@ -989,14 +1477,17 @@ final class AppListView: NSView {
         let safeIDs = SafeAppPrefs.bundleIDs()
         let pids = Set(rows.lazy.filter { !$0.isSafe }.map(\.pid))
         for pid in pids {
+            quittingPIDs.insert(pid)
             AppProcessTerminator.requestQuit(pid: pid)
         }
+        needsDisplay = true
         RunningAppWindowCloser.closeAll(excludingBundleIDs: safeIDs, quittingPIDs: pids)
     }
 
     @objc private func toggleSelectedSafeZone() {
         let bundleIDs = Set(selectedRows.compactMap(\.bundleIdentifier))
         SafeAppPrefs.setBundleIDs(SafeAppPrefs.bundleIDs().symmetricDifference(bundleIDs))
+        clearSelection()
         refresh()
     }
 }
