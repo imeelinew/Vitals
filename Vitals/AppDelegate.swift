@@ -9,6 +9,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem!
     private let windowManagement = WindowManagementService()
     private let updateService = UpdateService()
+    private let memoryPressureItem = NSMenuItem()
     private let appListItem = NSMenuItem()
     private var launchAtLoginItem: NSMenuItem?
     private var checkForUpdatesItem: NSMenuItem?
@@ -85,6 +86,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let menu = NSMenu()
         menu.delegate = self
 
+        menu.addItem(memoryPressureItem)
+        menu.addItem(.separator())
         menu.addItem(appListItem)
         menu.addItem(.separator())
 
@@ -136,6 +139,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
 extension AppDelegate: NSMenuDelegate {
     func menuNeedsUpdate(_ menu: NSMenu) {
+        if let memoryPressure = memoryPressureItem.view as? MemoryPressureView {
+            memoryPressure.refresh()
+        } else {
+            memoryPressureItem.view = MemoryPressureView()
+        }
+
         let appList = appListItem.view as? AppListView ?? AppListView()
         appListItem.view = appList
         appList.refresh()
@@ -145,6 +154,7 @@ extension AppDelegate: NSMenuDelegate {
     }
 
     func menuDidClose(_ menu: NSMenu) {
+        memoryPressureItem.view = nil
         appListItem.view = nil
 
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {

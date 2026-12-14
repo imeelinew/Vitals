@@ -636,10 +636,10 @@ final class AppListView: NSView {
     private let quitAllButton = HoldDangerButton()
 
     // Layout geometry
-    private let panelWidth: CGFloat = 276
-    private let margin: CGFloat = 14
-    private var contentWidth: CGFloat { panelWidth - margin * 2 }
-    private let headerY: CGFloat = 10
+    private let panelWidth: CGFloat = MenuPanelLayout.width
+    private let margin: CGFloat = MenuPanelLayout.margin
+    private var contentWidth: CGFloat { MenuPanelLayout.contentWidth }
+    private let headerY: CGFloat = 8
     private let headerHeight: CGFloat = 20
     private let headerBottomGap: CGFloat = 8
     private let rowHeight: CGFloat = 30
