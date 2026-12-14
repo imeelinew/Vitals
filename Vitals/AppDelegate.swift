@@ -23,12 +23,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         ensureInitialLaunchAtLogin()
         migrateLaunchAtLoginIfNeeded()
 
-        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
-        let symbol = NSImage(systemSymbolName: "gauge.with.needle", accessibilityDescription: "Vitals")?
-            .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 16, weight: .medium))
-        symbol?.isTemplate = true
-        statusItem.button?.image = symbol
-        statusItem.button?.imagePosition = .imageOnly
+        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        if let button = statusItem.button {
+            button.image = MenuBarIcon.symbolImage
+            button.imagePosition = .imageOnly
+            button.imageScaling = .scaleNone
+            button.setAccessibilityLabel("Vitals")
+            button.toolTip = "Vitals"
+        }
 
         windowManagement.start()
         buildMenu()
@@ -160,5 +162,32 @@ extension AppDelegate: NSMenuDelegate {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
             malloc_zone_pressure_relief(nil, 0)
         }
+    }
+}
+
+private enum MenuBarIcon {
+    // 15pt semibold `gauge.with.needle` (~15.5pt ink) matches Kit's menu bar icon height and visual center.
+    private static let canvasSize: CGFloat = 18
+
+    static var symbolImage: NSImage {
+        guard let base = NSImage(
+            systemSymbolName: "gauge.with.needle",
+            accessibilityDescription: "Vitals"
+        ) else { return NSImage() }
+        let configuration = NSImage.SymbolConfiguration(pointSize: 15, weight: .semibold)
+        let symbol = base.withSymbolConfiguration(configuration) ?? base
+        let side = max(Self.canvasSize, max(symbol.size.width, symbol.size.height))
+        let image = NSImage(size: NSSize(width: side, height: side), flipped: false) { bounds in
+            let symbolRect = NSRect(
+                x: (bounds.width - symbol.size.width) / 2,
+                y: (bounds.height - symbol.size.height) / 2,
+                width: symbol.size.width,
+                height: symbol.size.height
+            )
+            symbol.draw(in: symbolRect)
+            return true
+        }
+        image.isTemplate = true
+        return image
     }
 }
