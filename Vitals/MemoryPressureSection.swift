@@ -29,6 +29,11 @@ enum MemoryPressureLevel: Int32 {
     }
 }
 
+struct MemoryPressureReading: Equatable {
+    let percent: Int
+    let level: MemoryPressureLevel
+}
+
 struct SystemMemorySnapshot {
     let pressurePercent: Int
     let level: MemoryPressureLevel
@@ -142,12 +147,35 @@ final class MemoryPressureSampler {
         return (appPages &+ wiredPages &+ compressedPages) &* pageSize
     }
 
-    private func readKernelPressurePercent(fallbackUsedBytes: UInt64) -> Int {
+    static func readCompactPressure() -> MemoryPressureReading {
+        MemoryPressureReading(
+            percent: readKernelPressurePercent() ?? 0,
+            level: readKernelPressureLevel()
+        )
+    }
+
+    static func readKernelPressurePercent() -> Int? {
         var freeLevel: Int32 = -1
         var size = MemoryLayout<Int32>.size
-        if sysctlbyname("kern.memorystatus_level", &freeLevel, &size, nil, 0) == 0,
-           freeLevel >= 0, freeLevel <= 100 {
-            return 100 - Int(freeLevel)
+        guard sysctlbyname("kern.memorystatus_level", &freeLevel, &size, nil, 0) == 0,
+              freeLevel >= 0, freeLevel <= 100 else {
+            return nil
+        }
+        return 100 - Int(freeLevel)
+    }
+
+    static func readKernelPressureLevel() -> MemoryPressureLevel {
+        var rawLevel: Int32 = 1
+        var size = MemoryLayout<Int32>.size
+        guard sysctlbyname("kern.memorystatus_vm_pressure_level", &rawLevel, &size, nil, 0) == 0 else {
+            return .normal
+        }
+        return MemoryPressureLevel(rawValue: rawLevel) ?? .normal
+    }
+
+    private func readKernelPressurePercent(fallbackUsedBytes: UInt64) -> Int {
+        if let percent = Self.readKernelPressurePercent() {
+            return percent
         }
         guard totalBytes > 0 else { return 0 }
         let fallback = Int((Double(fallbackUsedBytes) / Double(totalBytes) * 100).rounded())
@@ -155,12 +183,7 @@ final class MemoryPressureSampler {
     }
 
     private func readKernelPressureLevel() -> MemoryPressureLevel {
-        var rawLevel: Int32 = 1
-        var size = MemoryLayout<Int32>.size
-        guard sysctlbyname("kern.memorystatus_vm_pressure_level", &rawLevel, &size, nil, 0) == 0 else {
-            return .normal
-        }
-        return MemoryPressureLevel(rawValue: rawLevel) ?? .normal
+        Self.readKernelPressureLevel()
     }
 
     private func readSwapUsedBytes() -> UInt64 {
@@ -222,6 +245,9 @@ final class MemoryPressureView: NSView {
         .foregroundColor: NSColor.tertiaryLabelColor
     ]
 
+    var onSnapshotUpdate: ((SystemMemorySnapshot) -> Void)?
+    var currentSnapshot: SystemMemorySnapshot { snapshot }
+
     override var isFlipped: Bool { true }
 
     init() {
@@ -267,6 +293,7 @@ final class MemoryPressureView: NSView {
     private func updateSnapshot(animated: Bool) {
         let next = sampler.sample()
         snapshot = next
+        onSnapshotUpdate?(next)
         let nextProgress = CGFloat(next.pressurePercent) / 100
 
         if animated,
