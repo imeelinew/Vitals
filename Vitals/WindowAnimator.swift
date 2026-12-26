@@ -97,7 +97,7 @@ final class WindowAnimator {
     }
 
     func move(_ window: AccessibleWindow, application: AXUIElement, pid: pid_t,
-              from start: CGRect, to target: CGRect, electron: Bool, maximized: Bool) async {
+              from start: CGRect, to target: CGRect, electron: Bool, fillsHeight: Bool) async {
         guard !Task.isCancelled else { return }
         let leased = acquire(application, pid: pid)
         defer { if leased { release(pid) } }
@@ -112,32 +112,31 @@ final class WindowAnimator {
             }
 
             let startTime = ProcessInfo.processInfo.systemUptime
-            var nextFrameTime = startTime
-            var lastPosition: CGPoint?
-            while !Task.isCancelled {
-                let progress = min((ProcessInfo.processInfo.systemUptime - startTime) / 0.20, 1)
-                if progress >= 1 { break }
+            var last = animationStart
+            await KeyRepeat.frames { _ in
+                let progress = (ProcessInfo.processInfo.systemUptime - startTime) / 0.20
+                guard progress < 1 else { return false }
                 let frame = animationStart.interpolated(to: target, progress: 1 - pow(1 - progress, 3))
-                if electron {
-                    let position = CGPoint(x: frame.minX.rounded(), y: frame.minY.rounded())
-                    if position != lastPosition {
-                        window.setPosition(position)
-                        lastPosition = position
-                    }
-                } else {
-                    window.setFrame(frame)
-                }
-                nextFrameTime += 1.0 / 60.0
-                let now = ProcessInfo.processInfo.systemUptime
-                // Sample real time after slow AX calls; never replay stale frames.
-                if nextFrameTime <= now { nextFrameTime = now + 1.0 / 60.0 }
-                guard await pause(UInt64((nextFrameTime - now) * 1_000_000_000)) else { return }
+                // Round edges together so a fixed screen edge stays pinned.
+                let position = CGPoint(x: frame.minX.rounded(), y: frame.minY.rounded())
+                let size = CGSize(width: frame.maxX.rounded() - position.x,
+                                  height: frame.maxY.rounded() - position.y)
+                if !electron && size != last.size { window.setSize(size) }
+                if position != last.origin { window.setPosition(position) }
+                last = CGRect(origin: position, size: size)
+                return true
             }
         }
-        await commit(window, target: target, maximized: maximized)
+        await commit(window, target: target, fillsHeight: fillsHeight)
     }
 
-    private func commit(_ window: AccessibleWindow, target: CGRect, maximized: Bool) async {
+    private func commit(_ window: AccessibleWindow, target: CGRect, fillsHeight: Bool) async {
+        guard !Task.isCancelled else { return }
+        window.setFrame(target)
+        guard await pause(16_000_000), let applied = window.frame else { return }
+        if fillsHeight ? applied.aligns(with: target) : applied.matches(target, tolerance: 0.5) { return }
+
+        // Keep the slower size-position-size retry for asynchronous or constrained apps.
         var request = target
         for _ in 0..<5 {
             guard !Task.isCancelled else { return }
@@ -148,7 +147,7 @@ final class WindowAnimator {
             window.setSize(request.size)
             guard await pause(40_000_000) else { return }
             guard let actual = window.frame else { return }
-            if maximized ? actual.aligns(with: target) : actual.matches(target, tolerance: 0.5) {
+            if fillsHeight ? actual.aligns(with: target) : actual.matches(target, tolerance: 0.5) {
                 return
             }
             // Compensate for apps that consistently apply a smaller AX frame.

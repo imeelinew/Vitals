@@ -42,7 +42,7 @@ final class WorkspaceMonitor: NSObject {
         ensureDockConnection()
         windows.adoptMaximizedWindows()
         let changed = updateLayout()
-        if changed { windows.reconcileMaximizedWindows(respectManualChanges: false) }
+        if changed { windows.reconcileTrackedWindows(respectManualChanges: false) }
         settle(reconcile: changed, environmentChanged: changed)
     }
 
@@ -57,7 +57,11 @@ final class WorkspaceMonitor: NSObject {
 
         let becameAvailable = notification.name == NSWorkspace.didActivateApplicationNotification
             || notification.name == NSWorkspace.didUnhideApplicationNotification
-        windows.adoptMaximizedWindows(of: becameAvailable ? application?.processIdentifier : nil)
+        // A batch quit can generate many notifications. Only inspect the new
+        // application here. A work-area change triggers a full scan below.
+        if !terminated, let application, application.activationPolicy == .regular {
+            windows.adoptMaximizedWindows(of: application.processIdentifier)
+        }
         settle(reconcile: becameAvailable)
     }
 
@@ -71,7 +75,8 @@ final class WorkspaceMonitor: NSObject {
     private func settle(reconcile: Bool, environmentChanged: Bool = false) {
         settlingTask?.cancel()
         settlingTask = nil
-        guard windows.hasMaximizedWindows else { return }
+        // Even with no tracked windows, a Dock resize can reveal an externally
+        // maximized window. Only scan applications once the visible frame changes.
         // Dock notifications precede the animation. Sample only for this event,
         // for at most three seconds, then release the task completely.
         settlingTask = Task { @MainActor [weak self] in
@@ -90,7 +95,7 @@ final class WorkspaceMonitor: NSObject {
                     stableSamples += 1
                 }
                 if shouldReconcile,
-                   windows.reconcileMaximizedWindows(respectManualChanges: !changed),
+                   windows.reconcileTrackedWindows(respectManualChanges: !changed),
                    stableSamples >= 4 {
                     settlingTask = nil
                     return
@@ -172,7 +177,6 @@ final class WorkspaceMonitor: NSObject {
         } else if notification == kAXUIElementDestroyedNotification as CFString {
             monitor.dockItems.removeAll { CFEqual($0, element) }
         }
-        monitor.windows.adoptMaximizedWindows()
         monitor.settle(reconcile: false)
     }
 }

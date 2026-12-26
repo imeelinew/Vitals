@@ -1,182 +1,4 @@
 import AppKit
-import ApplicationServices
-import Darwin
-
-struct RunningAppInfo {
-    let pid: pid_t
-    let name: String
-    let bundleIdentifier: String?
-    let bundleURL: URL?
-    var memoryBytes: UInt64 = 0
-
-    var memoryText: String {
-        Self.formatBytes(memoryBytes)
-    }
-
-    static func formatBytes(_ bytes: UInt64) -> String {
-        let mb = Double(bytes) / 1_048_576
-        if mb >= 1024 {
-            return String(format: "%.1f GB", mb / 1024)
-        }
-        return String(format: "%.0f MB", mb)
-    }
-}
-
-enum AppListSection {
-    static let finderBundleID = "com.apple.finder"
-
-    // PROC_PIDCOALITIONINFO is the Darwin proc_pidinfo flavor used by XNU, but
-    // its declaration lives in Apple's private proc_info header. Keep the
-    // small value type local instead of importing or retaining a heavyweight API.
-    private struct ProcessCoalitionInfo {
-        var resourceID: UInt64 = 0
-        var jetsamID: UInt64 = 0
-        var reserved1: UInt64 = 0
-        var reserved2: UInt64 = 0
-        var reserved3: UInt64 = 0
-    }
-
-    private static let procPIDCoalitionInfo: Int32 = 20
-    private static let processPathBufferSize: UInt32 = 4_096
-
-    static func runningApplications() -> [NSRunningApplication] {
-        let ownPID = ProcessInfo.processInfo.processIdentifier
-        return NSWorkspace.shared.runningApplications.filter {
-            $0.activationPolicy == .regular
-                && $0.processIdentifier != ownPID
-                && $0.bundleIdentifier != finderBundleID
-                && !$0.isTerminated
-        }
-    }
-
-    static func collectAll() -> [RunningAppInfo] {
-        autoreleasepool {
-            var apps = runningApplications().map {
-                RunningAppInfo(
-                    pid: $0.processIdentifier,
-                    name: $0.localizedName ?? $0.bundleIdentifier ?? "PID \($0.processIdentifier)",
-                    bundleIdentifier: $0.bundleIdentifier,
-                    bundleURL: $0.bundleURL
-                )
-            }
-            aggregateMemory(into: &apps)
-            return apps.sorted { $0.memoryBytes > $1.memoryBytes }
-        }
-    }
-
-    private static func aggregateMemory(into groups: inout [RunningAppInfo]) {
-        guard !groups.isEmpty else { return }
-
-        var coalitionOwners: [UInt64: Int] = [:]
-        var ambiguousCoalitions = Set<UInt64>()
-        var bundleOwners: [String: Int] = [:]
-
-        for index in groups.indices {
-            if let coalitionID = resourceCoalitionID(for: groups[index].pid) {
-                if coalitionOwners[coalitionID] == nil, !ambiguousCoalitions.contains(coalitionID) {
-                    coalitionOwners[coalitionID] = index
-                } else {
-                    coalitionOwners.removeValue(forKey: coalitionID)
-                    ambiguousCoalitions.insert(coalitionID)
-                }
-            }
-            if let bundlePath = groups[index].bundleURL?.path {
-                bundleOwners[bundlePath] = index
-            }
-        }
-
-        let bufferCount = proc_listpids(UInt32(PROC_ALL_PIDS), 0, nil, 0)
-        guard bufferCount > 0 else {
-            sampleMainProcesses(into: &groups)
-            return
-        }
-
-        let count = Int(bufferCount) / MemoryLayout<pid_t>.size
-        var pids = [pid_t](repeating: 0, count: count)
-        let actual = proc_listpids(UInt32(PROC_ALL_PIDS), 0, &pids, bufferCount)
-        guard actual > 0 else {
-            sampleMainProcesses(into: &groups)
-            return
-        }
-
-        let actualCount = Int(actual) / MemoryLayout<pid_t>.size
-        var pathBuffer = [CChar](repeating: 0, count: Int(processPathBufferSize))
-
-        for pid in pids.prefix(actualCount) where pid > 0 {
-            var owner: Int?
-            if let coalitionID = resourceCoalitionID(for: pid) {
-                owner = coalitionOwners[coalitionID]
-            }
-
-            if owner == nil {
-                let length = proc_pidpath(pid, &pathBuffer, processPathBufferSize)
-                if length > 0 {
-                    let path = String(cString: pathBuffer)
-                    if let bundlePath = outermostBundlePath(in: path) {
-                        owner = bundleOwners[bundlePath]
-                    }
-                }
-            }
-
-            if let owner {
-                groups[owner].memoryBytes &+= memoryBytes(for: pid)
-            }
-        }
-    }
-
-    private static func sampleMainProcesses(into groups: inout [RunningAppInfo]) {
-        for index in groups.indices {
-            groups[index].memoryBytes = memoryBytes(for: groups[index].pid)
-        }
-    }
-
-    private static func outermostBundlePath(in executablePath: String) -> String? {
-        guard let range = executablePath.range(of: ".app/") else { return nil }
-        return String(executablePath[..<range.lowerBound]) + ".app"
-    }
-
-    private static func resourceCoalitionID(for pid: pid_t) -> UInt64? {
-        var info = ProcessCoalitionInfo()
-        let expectedSize = Int32(MemoryLayout<ProcessCoalitionInfo>.size)
-        let size = proc_pidinfo(
-            pid,
-            procPIDCoalitionInfo,
-            0,
-            &info,
-            expectedSize
-        )
-        guard size == expectedSize, info.resourceID != 0 else { return nil }
-        return info.resourceID
-    }
-
-    private static func memoryBytes(for pid: pid_t) -> UInt64 {
-        physicalFootprintBytes(for: pid) ?? residentBytes(for: pid)
-    }
-
-    private static func physicalFootprintBytes(for pid: pid_t) -> UInt64? {
-        var info = rusage_info_v2()
-        let result = withUnsafeMutablePointer(to: &info) { pointer in
-            pointer.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) { rebound in
-                proc_pid_rusage(pid, RUSAGE_INFO_V2, rebound)
-            }
-        }
-        guard result == 0 else { return nil }
-        return info.ri_phys_footprint
-    }
-
-    private static func residentBytes(for pid: pid_t) -> UInt64 {
-        var info = proc_taskinfo()
-        let size = proc_pidinfo(
-            pid,
-            PROC_PIDTASKINFO,
-            0,
-            &info,
-            Int32(MemoryLayout<proc_taskinfo>.size)
-        )
-        guard size == Int32(MemoryLayout<proc_taskinfo>.size) else { return 0 }
-        return info.pti_resident_size
-    }
-}
 
 private enum AppIcon {
     static let size = NSSize(width: 20, height: 20)
@@ -209,386 +31,6 @@ private enum SymbolCache {
     }
 }
 
-private class PillActionButton: NSButton {
-    enum Tone {
-        case neutral
-        case destructive
-    }
-
-    var tone: Tone = .neutral {
-        didSet { needsDisplay = true }
-    }
-
-    private(set) var isHovered = false
-    private var hoverTrackingArea: NSTrackingArea?
-
-    override func updateTrackingAreas() {
-        super.updateTrackingAreas()
-        if let hoverTrackingArea {
-            removeTrackingArea(hoverTrackingArea)
-        }
-        let area = NSTrackingArea(
-            rect: bounds,
-            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
-            owner: self,
-            userInfo: nil
-        )
-        addTrackingArea(area)
-        hoverTrackingArea = area
-    }
-
-    override func mouseEntered(with event: NSEvent) {
-        isHovered = true
-        needsDisplay = true
-    }
-
-    override func mouseExited(with event: NSEvent) {
-        isHovered = false
-        needsDisplay = true
-    }
-
-    override func draw(_ dirtyRect: NSRect) {
-        let rect = bounds.insetBy(dx: 0.5, dy: 0.5)
-        let path = NSBezierPath(roundedRect: rect, xRadius: 8, yRadius: 8)
-
-        let fillColor: NSColor
-        let strokeColor: NSColor
-        let textColor: NSColor
-
-        if !isEnabled {
-            fillColor = NSColor.labelColor.withAlphaComponent(0.03)
-            strokeColor = NSColor.labelColor.withAlphaComponent(0.06)
-            textColor = NSColor.tertiaryLabelColor
-        } else {
-            switch tone {
-            case .neutral:
-                let alpha: CGFloat = isHighlighted ? 0.13 : (isHovered ? 0.10 : 0.06)
-                fillColor = NSColor.labelColor.withAlphaComponent(alpha)
-                strokeColor = NSColor.labelColor.withAlphaComponent(isHovered ? 0.14 : 0.09)
-                textColor = NSColor.labelColor.withAlphaComponent(0.9)
-            case .destructive:
-                let alpha: CGFloat = isHighlighted ? 0.22 : (isHovered ? 0.17 : 0.11)
-                fillColor = NSColor.systemRed.withAlphaComponent(alpha)
-                strokeColor = NSColor.systemRed.withAlphaComponent(isHovered ? 0.36 : 0.22)
-                textColor = NSColor.systemRed
-            }
-        }
-
-        fillColor.setFill()
-        path.fill()
-        strokeColor.setStroke()
-        path.lineWidth = 1
-        path.stroke()
-
-        let attributes: [NSAttributedString.Key: Any] = [
-            .font: font ?? NSFont.systemFont(ofSize: 12, weight: .medium),
-            .foregroundColor: textColor
-        ]
-        let text = title as NSString
-        let size = text.size(withAttributes: attributes)
-        text.draw(
-            at: NSPoint(x: round(bounds.midX - size.width / 2), y: round(bounds.midY - size.height / 2)),
-            withAttributes: attributes
-        )
-    }
-}
-
-private final class HoldDangerButton: PillActionButton {
-    private static let holdDuration: Double = 1.05
-    private static let frameInterval: TimeInterval = 1.0 / 60.0
-    private static let retractionDuration: Double = 0.22
-    private static let initialProgress: CGFloat = 0.03
-    private static let holdTitle = "继续按住以清空"
-    private static let holdTitleAttributes: [NSAttributedString.Key: Any] = [
-        .font: NSFont.systemFont(ofSize: 12, weight: .medium),
-        .foregroundColor: NSColor.systemRed
-    ]
-    private static let filledTitleAttributes: [NSAttributedString.Key: Any] = [
-        .font: NSFont.systemFont(ofSize: 12, weight: .medium),
-        .foregroundColor: NSColor.white
-    ]
-
-    private var holdProgress: CGFloat = 0
-    private var hasConfirmation = false
-    private var retractionTimer: Timer?
-
-    override func mouseDown(with event: NSEvent) {
-        guard isEnabled, let trackingWindow = window else {
-            super.mouseDown(with: event)
-            return
-        }
-
-        stopRetraction()
-        holdProgress = 0
-        hasConfirmation = false
-        setHoldProgress(Self.initialProgress)
-
-        let startedAt = DispatchTime.now().uptimeNanoseconds
-        let eventMask: NSEvent.EventTypeMask = [.leftMouseDragged, .leftMouseUp]
-        var didTrigger = false
-        var wasCancelled = false
-        var endedByMouseUp = false
-
-        while !endedByMouseUp {
-            guard window === trackingWindow, trackingWindow.isVisible else {
-                wasCancelled = true
-                break
-            }
-
-            if !wasCancelled, !didTrigger {
-                let elapsedNanoseconds = DispatchTime.now().uptimeNanoseconds - startedAt
-                let elapsed = Double(elapsedNanoseconds) / 1_000_000_000
-                setHoldProgress(max(holdProgress, CGFloat(elapsed / Self.holdDuration)))
-
-                if holdProgress >= 1 {
-                    didTrigger = true
-                    trackingWindow.displayIfNeeded()
-                    hasConfirmation = true
-                    sendAction(action, to: target)
-                    hasConfirmation = false
-                }
-            }
-
-            let deadline = Date(timeIntervalSinceNow: Self.frameInterval)
-            guard let nextEvent = trackingWindow.nextEvent(
-                matching: eventMask,
-                until: deadline,
-                inMode: .eventTracking,
-                dequeue: true
-            ) else {
-                continue
-            }
-
-            switch nextEvent.type {
-            case .leftMouseDragged:
-                let point = convert(nextEvent.locationInWindow, from: nil)
-                if !bounds.contains(point) {
-                    wasCancelled = true
-                    resetVisualState()
-                }
-            case .leftMouseUp:
-                endedByMouseUp = true
-            default:
-                break
-            }
-        }
-
-        if wasCancelled {
-            resetVisualState()
-        } else {
-            startRetraction()
-        }
-    }
-
-    func consumeConfirmation() -> Bool {
-        defer { hasConfirmation = false }
-        return hasConfirmation
-    }
-
-    override func draw(_ dirtyRect: NSRect) {
-        let buttonRect = bounds.insetBy(dx: 0.5, dy: 0.5)
-        let path = NSBezierPath(roundedRect: buttonRect, xRadius: 8, yRadius: 8)
-
-        guard holdProgress > 0 else {
-            // Calm neutral at rest; softly hints danger only on hover.
-            let fillColor: NSColor
-            let strokeColor: NSColor
-            let textColor: NSColor
-            if !isEnabled {
-                fillColor = NSColor.labelColor.withAlphaComponent(0.03)
-                strokeColor = NSColor.labelColor.withAlphaComponent(0.06)
-                textColor = NSColor.tertiaryLabelColor
-            } else if isHovered {
-                fillColor = NSColor.systemRed.withAlphaComponent(0.10)
-                strokeColor = NSColor.systemRed.withAlphaComponent(0.28)
-                textColor = NSColor.systemRed
-            } else {
-                fillColor = NSColor.labelColor.withAlphaComponent(0.055)
-                strokeColor = NSColor.labelColor.withAlphaComponent(0.10)
-                textColor = NSColor.labelColor.withAlphaComponent(0.85)
-            }
-
-            fillColor.setFill()
-            path.fill()
-            strokeColor.setStroke()
-            path.lineWidth = 1
-            path.stroke()
-
-            let attributes: [NSAttributedString.Key: Any] = [
-                .font: font ?? NSFont.systemFont(ofSize: 12, weight: .medium),
-                .foregroundColor: textColor
-            ]
-            let text = title as NSString
-            let size = text.size(withAttributes: attributes)
-            text.draw(
-                at: NSPoint(x: round(bounds.midX - size.width / 2), y: round(bounds.midY - size.height / 2)),
-                withAttributes: attributes
-            )
-            return
-        }
-
-        NSColor.systemRed.withAlphaComponent(0.12).setFill()
-        path.fill()
-        NSColor.systemRed.withAlphaComponent(0.35).setStroke()
-        path.lineWidth = 1
-        path.stroke()
-
-        let progressRect = NSRect(
-            x: buttonRect.minX,
-            y: buttonRect.minY,
-            width: buttonRect.width * holdProgress,
-            height: buttonRect.height
-        )
-        NSGraphicsContext.saveGraphicsState()
-        path.addClip()
-        NSColor.systemRed.setFill()
-        progressRect.fill()
-        NSGraphicsContext.restoreGraphicsState()
-
-        let title = Self.holdTitle as NSString
-        let size = title.size(withAttributes: Self.holdTitleAttributes)
-        let titlePoint = NSPoint(
-            x: round(bounds.midX - size.width / 2),
-            y: round(bounds.midY - size.height / 2)
-        )
-        title.draw(at: titlePoint, withAttributes: Self.holdTitleAttributes)
-
-        NSGraphicsContext.saveGraphicsState()
-        path.addClip()
-        NSBezierPath(rect: progressRect).addClip()
-        title.draw(at: titlePoint, withAttributes: Self.filledTitleAttributes)
-        NSGraphicsContext.restoreGraphicsState()
-    }
-
-    private func setHoldProgress(_ progress: CGFloat) {
-        let clamped = min(max(progress, 0), 1)
-        guard clamped != holdProgress else { return }
-        holdProgress = clamped
-        needsDisplay = true
-        displayIfNeeded()
-    }
-
-    private func startRetraction() {
-        stopRetraction()
-        let startingProgress = holdProgress
-        guard startingProgress > 0 else {
-            resetVisualState()
-            return
-        }
-
-        let startedAt = DispatchTime.now().uptimeNanoseconds
-        let timer = Timer(timeInterval: Self.frameInterval, repeats: true) { [weak self] timer in
-            guard let self else {
-                timer.invalidate()
-                return
-            }
-
-            let elapsedNanoseconds = DispatchTime.now().uptimeNanoseconds - startedAt
-            let elapsed = Double(elapsedNanoseconds) / 1_000_000_000
-            let fraction = min(elapsed / Self.retractionDuration, 1)
-            let remaining = 1 - fraction
-            self.setHoldProgress(startingProgress * CGFloat(remaining * remaining * remaining))
-
-            if fraction >= 1 {
-                self.resetVisualState()
-            }
-        }
-        retractionTimer = timer
-        RunLoop.main.add(timer, forMode: .common)
-    }
-
-    private func stopRetraction() {
-        retractionTimer?.invalidate()
-        retractionTimer = nil
-    }
-
-    private func resetVisualState() {
-        stopRetraction()
-        holdProgress = 0
-        hasConfirmation = false
-        needsDisplay = true
-        displayIfNeeded()
-    }
-
-    deinit {
-        retractionTimer?.invalidate()
-    }
-}
-
-enum SafeAppPrefs {
-    private static let key = "appList.safeAppBundleIDs"
-    private static let defaults = UserDefaults.standard
-
-    static func bundleIDs() -> Set<String> {
-        Set(defaults.stringArray(forKey: key) ?? [])
-    }
-
-    static func setBundleIDs(_ ids: Set<String>) {
-        defaults.set(Array(ids).sorted(), forKey: key)
-    }
-}
-
-private enum AppProcessTerminator {
-    static func requestQuit(pid: pid_t) {
-        guard let app = NSRunningApplication(processIdentifier: pid),
-              app.bundleIdentifier != AppListSection.finderBundleID else { return }
-        // A normal quit lets the application handle unsaved work or cancel quitting.
-        _ = app.terminate()
-    }
-}
-
-private enum RunningAppWindowCloser {
-    static func requestAccessIfNeeded() -> Bool {
-        guard !AXIsProcessTrusted() else { return true }
-        let promptKey = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
-        _ = AXIsProcessTrustedWithOptions([promptKey: true] as CFDictionary)
-        return false
-    }
-
-    static func closeAll(excludingBundleIDs safeIDs: Set<String>, quittingPIDs: Set<pid_t>) {
-        autoreleasepool {
-            closeAllRunningApplicationWindows(excludingBundleIDs: safeIDs, quittingPIDs: quittingPIDs)
-        }
-    }
-
-    private static func closeAllRunningApplicationWindows(excludingBundleIDs safeIDs: Set<String>, quittingPIDs: Set<pid_t>) {
-        guard AXIsProcessTrusted() else { return }
-
-        let ownPID = ProcessInfo.processInfo.processIdentifier
-        for app in NSWorkspace.shared.runningApplications {
-            guard app.processIdentifier != ownPID, app.activationPolicy != .prohibited else { continue }
-            // Leave save/cancel handling entirely to apps already asked to quit.
-            guard !quittingPIDs.contains(app.processIdentifier) else { continue }
-            if let bundleID = app.bundleIdentifier,
-               bundleID != AppListSection.finderBundleID,
-               safeIDs.contains(bundleID) { continue }
-            closeWindows(of: app.processIdentifier)
-        }
-    }
-
-    private static func closeWindows(of pid: pid_t) {
-        let application = AXUIElementCreateApplication(pid)
-        var windowsValue: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(
-            application,
-            kAXWindowsAttribute as CFString,
-            &windowsValue
-        ) == .success, let windows = windowsValue as? [AXUIElement] else { return }
-
-        for window in windows {
-            var closeButtonValue: CFTypeRef?
-            guard AXUIElementCopyAttributeValue(
-                window,
-                kAXCloseButtonAttribute as CFString,
-                &closeButtonValue
-            ) == .success, let closeButtonValue else { continue }
-
-            let closeButton = closeButtonValue as! AXUIElement
-            _ = AXUIElementPerformAction(closeButton, kAXPressAction as CFString)
-        }
-    }
-}
-
 final class AppListView: NSView {
     private enum InlineAction: Equatable {
         case shield
@@ -597,12 +39,11 @@ final class AppListView: NSView {
 
     private struct Row {
         var frame: NSRect
-        let pid: pid_t
+        let app: RunningAppInfo
         let icon: NSImage?
-        let name: String
-        let memoryBytes: UInt64
         let memoryText: String
-        let bundleIdentifier: String?
+        var pid: pid_t { app.pid }
+        var bundleIdentifier: String? { app.bundleIdentifier }
         let isSafe: Bool
         var isSelected: Bool
         var opacity: CGFloat = 1
@@ -610,7 +51,8 @@ final class AppListView: NSView {
 
     private var rows: [Row] = []
     private var departingRows: [Row] = []
-    private var quittingPIDs = Set<pid_t>()
+    private var pendingQuits: [pid_t: TimeInterval] = [:]
+    private var pressedQuitPID: pid_t?
     private var listAnimationTimer: Timer?
     private var safeHeaderOpacity: CGFloat = 1
     private var emptyStateOpacity: CGFloat = 1
@@ -753,7 +195,7 @@ final class AppListView: NSView {
             return
         }
 
-        let timer = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in
+        let timer = Timer(timeInterval: 0.2, repeats: true) { [weak self] _ in
             self?.refreshIfRunningAppsChanged()
         }
         // Keep checking during menu tracking, when main-queue delays may not run.
@@ -767,10 +209,17 @@ final class AppListView: NSView {
     }
 
     private func refreshIfRunningAppsChanged() {
-        let runningPIDs = Set(AppListSection.runningApplications().map(\.processIdentifier))
-        quittingPIDs.formIntersection(runningPIDs)
+        let runningPIDs = AppListSection.runningPIDs()
+        // terminate() acknowledges delivery only. A save prompt can delay or cancel it.
+        let now = ProcessInfo.processInfo.systemUptime
+        let count = pendingQuits.count
+        pendingQuits = pendingQuits.filter { now < $0.value }
+        if count != pendingQuits.count {
+            syncHoverWithCurrentMouse()
+            needsDisplay = true
+        }
         guard runningPIDs != Set(rows.map(\.pid)) else { return }
-        refresh()
+        refresh(runningPIDs: runningPIDs)
     }
 
     private func configureButton(_ button: PillActionButton, tone: PillActionButton.Tone, action: Selector) {
@@ -783,16 +232,25 @@ final class AppListView: NSView {
         addSubview(button)
     }
 
-    func refresh() {
+    func refresh(runningPIDs: Set<pid_t>? = nil) {
         let previousRows = rows
         let previousHeader = safeHeaderFrame
         let previousHeaderOpacity = safeHeaderOpacity
         let previousHeight = frame.height
         listAnimationTimer?.invalidate()
         listAnimationTimer = nil
-        autoreleasepool {
-            rebuildRows(from: AppListSection.collectAll())
+        // Keep survivors in the same slots relative to one another while the menu
+        // is open. Exits alone need neither a process scan nor fresh icon rendering.
+        let known = Set(rows.map(\.pid))
+        let apps: [RunningAppInfo]
+        if let runningPIDs, runningPIDs.isSubset(of: known) {
+            apps = rows.filter { runningPIDs.contains($0.pid) }.map(\.app)
+        } else {
+            let snapshot = AppListSection.collectAll()
+            let byPID = Dictionary(uniqueKeysWithValues: snapshot.map { ($0.pid, $0) })
+            apps = rows.compactMap { byPID[$0.pid] } + snapshot.filter { !known.contains($0.pid) }
         }
+        rebuildRows(from: apps)
         let layoutChanged = previousRows.map(\.pid) != rows.map(\.pid)
             || previousHeader != safeHeaderFrame
         if layoutChanged, window?.isVisible == true,
@@ -815,14 +273,18 @@ final class AppListView: NSView {
         let targetHeader = safeHeaderFrame
         let targetPIDs = Set(targets.map(\.pid))
         let starts = Dictionary(uniqueKeysWithValues: previousRows.map { ($0.pid, $0) })
-        let removed = previousRows.filter { !targetPIDs.contains($0.pid) } + departingRows
+        let removed = (previousRows + departingRows).filter {
+            !targetPIDs.contains($0.pid) && $0.opacity > 0
+        }
         let targetBottom = targets.last?.frame.maxY ?? (headerY + headerHeight + headerBottomGap + rowHeight)
         let previousBottom = previousHeight - (actionBarTopGap + actionBarHeight + bottomPadding)
+        let initialEmptyOpacity = previousRows.contains { !$0.isSafe } ? 0 : emptyStateOpacity
         let startedAt = ProcessInfo.processInfo.systemUptime
-        let fadeDuration = removed.isEmpty && !(previousHeader != nil && targetHeader == nil) ? 0.0 : 0.11
-        let movementDuration = 0.22
+        let fadeDuration = removed.isEmpty && !(previousHeader != nil && targetHeader == nil) ? 0.0 : 0.085
+        let movementDuration = 0.18
 
         func render(fade: CGFloat, movement progress: CGFloat, in view: AppListView) {
+            let selected = Set(view.selectedRows.map(\.pid))
             view.rows = targets.map { target in
                 var row = target
                 if let start = starts[target.pid] {
@@ -832,12 +294,11 @@ final class AppListView: NSView {
                     row.frame.origin.y += 6 * (1 - progress)
                     row.opacity = progress
                 }
-                row.isSelected = view.rows.first(where: { $0.pid == target.pid })?.isSelected ?? target.isSelected
+                row.isSelected = selected.contains(target.pid)
                 return row
             }
-            view.departingRows = removed.map { source in
+            view.departingRows = fade >= 1 ? [] : removed.map { source in
                 var row = source
-                row.frame.origin.x += 10 * fade
                 row.opacity *= 1 - fade
                 return row
             }
@@ -853,8 +314,9 @@ final class AppListView: NSView {
                 view.safeHeaderFrame = fade < 1 ? previousHeader : nil
                 view.safeHeaderOpacity = previousHeaderOpacity * (1 - fade)
             }
-            view.emptyStateOpacity = previousRows.isEmpty ? 1 : progress
+            view.emptyStateOpacity = initialEmptyOpacity + (1 - initialEmptyOpacity) * progress
             view.layoutButtons(contentBottom: previousBottom + (targetBottom - previousBottom) * progress)
+            view.syncHoverWithCurrentMouse()
             view.needsDisplay = true
         }
 
@@ -880,6 +342,7 @@ final class AppListView: NSView {
     }
 
     private func rebuildRows(from apps: [RunningAppInfo]) {
+        let icons = Dictionary(uniqueKeysWithValues: rows.map { ($0.pid, $0.icon) })
         let selectedPIDs = Set(rows.lazy.filter(\.isSelected).map(\.pid))
         rows.removeAll(keepingCapacity: true)
         safeHeaderFrame = nil
@@ -908,7 +371,7 @@ final class AppListView: NSView {
         var y = headerY + headerHeight + headerBottomGap
 
         if !normal.isEmpty {
-            appendRows(normal, isSafe: false, selectedPIDs: selectedPIDs, y: &y)
+            appendRows(normal, isSafe: false, icons: icons, selectedPIDs: selectedPIDs, y: &y)
         } else if !safe.isEmpty {
             // Leave room for the quiet "工作区已清空" note above Safe Zone.
             y += rowHeight + rowSpacing
@@ -918,7 +381,7 @@ final class AppListView: NSView {
             y += sectionSpacing - rowSpacing
             safeHeaderFrame = NSRect(x: margin, y: y, width: contentWidth, height: sectionHeaderHeight)
             y += sectionHeaderHeight + 6
-            appendRows(safe, isSafe: true, selectedPIDs: selectedPIDs, y: &y)
+            appendRows(safe, isSafe: true, icons: icons, selectedPIDs: selectedPIDs, y: &y)
         }
 
         updateButtons()
@@ -936,7 +399,7 @@ final class AppListView: NSView {
         setFrameSize(NSSize(width: panelWidth, height: barY + actionBarHeight + bottomPadding))
     }
 
-    private func appendRows(_ infos: [RunningAppInfo], isSafe: Bool, selectedPIDs: Set<pid_t>, y: inout CGFloat) {
+    private func appendRows(_ infos: [RunningAppInfo], isSafe: Bool, icons: [pid_t: NSImage?], selectedPIDs: Set<pid_t>, y: inout CGFloat) {
         for info in infos {
             rows.append(Row(
                 frame: NSRect(
@@ -945,12 +408,9 @@ final class AppListView: NSView {
                     width: contentWidth + rowHorizontalBleed * 2,
                     height: rowHeight
                 ),
-                pid: info.pid,
-                icon: AppIcon.rendered(for: info.bundleURL),
-                name: info.name,
-                memoryBytes: info.memoryBytes,
+                app: info,
+                icon: icons[info.pid] ?? AppIcon.rendered(for: info.bundleURL),
                 memoryText: info.memoryText,
-                bundleIdentifier: info.bundleIdentifier,
                 isSafe: isSafe,
                 isSelected: selectedPIDs.contains(info.pid)
             ))
@@ -993,7 +453,7 @@ final class AppListView: NSView {
     }
 
     private func inlineAction(at point: NSPoint, in row: Row) -> InlineAction? {
-        guard !hasSelection else { return nil }
+        guard !hasSelection, listAnimationTimer == nil, pendingQuits[row.pid] == nil else { return nil }
         if !row.isSafe, quitActionRect(for: row).contains(point) {
             return .quit
         }
@@ -1085,7 +545,7 @@ final class AppListView: NSView {
         } else {
             let normalRows = rows.filter { !$0.isSafe }
             guard !normalRows.isEmpty else { return }
-            let totalBytes = normalRows.reduce(UInt64(0)) { $0 &+ $1.memoryBytes }
+            let totalBytes = normalRows.reduce(UInt64(0)) { $0 &+ $1.app.memoryBytes }
             let summary = "\(normalRows.count) 个应用 · \(RunningAppInfo.formatBytes(totalBytes))" as NSString
             let summarySize = summary.size(withAttributes: headerMetaAttributes)
             summary.draw(
@@ -1102,8 +562,15 @@ final class AppListView: NSView {
         NSGraphicsContext.saveGraphicsState()
         defer { NSGraphicsContext.restoreGraphicsState() }
 
-        let effectiveAlpha = quittingPIDs.contains(row.pid) ? row.opacity * 0.45 : row.opacity
-        NSGraphicsContext.current?.cgContext.setAlpha(effectiveAlpha)
+        // NSImage drawing can reset the context alpha. Composite the whole row once.
+        let alpha = row.opacity * (pendingQuits[row.pid] != nil ? 0.45 : 1)
+        guard alpha > 0 else { return }
+        let context = NSGraphicsContext.current?.cgContext
+        if alpha < 1 {
+            context?.setAlpha(alpha)
+            context?.beginTransparencyLayer(auxiliaryInfo: nil)
+        }
+        defer { if alpha < 1 { context?.endTransparencyLayer() } }
 
         // Row capsule background
         if row.isSelected {
@@ -1132,7 +599,7 @@ final class AppListView: NSView {
         )
 
         let nameX = iconRect.maxX + iconNameGap
-        let showInlineActions = isHovered && !hasSelection
+        let showInlineActions = isHovered && !hasSelection && listAnimationTimer == nil && pendingQuits[row.pid] == nil
         let trailingRightEdge: CGFloat
 
         if showInlineActions {
@@ -1197,7 +664,7 @@ final class AppListView: NSView {
         let titleAttrs = row.isSafe ? safeNameAttributes : nameAttributes
         let nameWidth = max(trailingRightEdge - nameX, 20)
         let singleLineHeight = ("Ag" as NSString).size(withAttributes: titleAttrs).height
-        (row.name as NSString).draw(
+        (row.app.name as NSString).draw(
             in: NSRect(
                 x: nameX,
                 y: round(row.frame.midY - singleLineHeight / 2),
@@ -1300,6 +767,7 @@ final class AppListView: NSView {
     }
 
     override func mouseDown(with event: NSEvent) {
+        pressedQuitPID = nil
         let point = convert(event.locationInWindow, from: nil)
 
         if hasSelection, cancelSelectionRect().contains(point) {
@@ -1307,6 +775,8 @@ final class AppListView: NSView {
             return
         }
 
+        // Ignore clicks aimed at a departing action instead of selecting its successor.
+        guard listAnimationTimer == nil else { return }
         if event.modifierFlags.contains(.control), toggleSafeZone(at: event.locationInWindow) {
             return
         }
@@ -1315,10 +785,7 @@ final class AppListView: NSView {
            let action = inlineAction(at: point, in: rows[idx]) {
             switch action {
             case .quit:
-                let pid = rows[idx].pid
-                quittingPIDs.insert(pid)
-                needsDisplay = true
-                AppProcessTerminator.requestQuit(pid: pid)
+                pressedQuitPID = rows[idx].pid
             case .shield:
                 if let bundleID = rows[idx].bundleIdentifier {
                     SafeAppPrefs.setBundleIDs(SafeAppPrefs.bundleIDs().symmetricDifference([bundleID]))
@@ -1328,6 +795,7 @@ final class AppListView: NSView {
             return
         }
 
+        if rows.contains(where: { pendingQuits[$0.pid] != nil && $0.frame.contains(point) }) { return }
         dragStartPoint = point
         dragStartIdx = rows.firstIndex { $0.frame.contains(point) }
         dragLastIdx = dragStartIdx
@@ -1376,6 +844,15 @@ final class AppListView: NSView {
             dragDirection = 0
         }
 
+        if let pid = pressedQuitPID {
+            pressedQuitPID = nil
+            let point = convert(event.locationInWindow, from: nil)
+            guard let row = rows.first(where: { $0.pid == pid }),
+                  inlineAction(at: point, in: row) == .quit else { return }
+            requestQuit(pid)
+            return
+        }
+
         guard let start = dragStartIdx, !dragDidMove else { return }
         if event.modifierFlags.contains(.shift), let anchor = anchorIdx {
             let target = !rows[start].isSelected
@@ -1398,7 +875,7 @@ final class AppListView: NSView {
 
     private func toggleSafeZone(at location: NSPoint) -> Bool {
         let point = convert(location, from: nil)
-        guard let index = rows.firstIndex(where: { $0.frame.contains(point) }),
+        guard listAnimationTimer == nil, let index = rows.firstIndex(where: { $0.frame.contains(point) }),
               let bundleID = rows[index].bundleIdentifier else { return false }
         SafeAppPrefs.setBundleIDs(SafeAppPrefs.bundleIDs().symmetricDifference([bundleID]))
         refresh()
@@ -1455,13 +932,16 @@ final class AppListView: NSView {
         }
     }
 
+    private func requestQuit(_ pid: pid_t) {
+        guard pendingQuits[pid] == nil, AppProcessTerminator.requestQuit(pid: pid) else { return }
+        pendingQuits[pid] = ProcessInfo.processInfo.systemUptime + 2
+        needsDisplay = true
+    }
+
     @objc private func quitSelected() {
         guard canQuitSelected else { return }
-        let pids = rows.lazy.filter(\.isSelected).map(\.pid)
-        for pid in pids {
-            quittingPIDs.insert(pid)
-            AppProcessTerminator.requestQuit(pid: pid)
-        }
+        let pids = selectedRows.map(\.pid)
+        for pid in pids { requestQuit(pid) }
         clearSelection()
     }
 
@@ -1471,10 +951,7 @@ final class AppListView: NSView {
 
         let safeIDs = SafeAppPrefs.bundleIDs()
         let pids = Set(rows.lazy.filter { !$0.isSafe }.map(\.pid))
-        for pid in pids {
-            quittingPIDs.insert(pid)
-            AppProcessTerminator.requestQuit(pid: pid)
-        }
+        for pid in pids { requestQuit(pid) }
         needsDisplay = true
         RunningAppWindowCloser.closeAll(excludingBundleIDs: safeIDs, quittingPIDs: pids)
     }

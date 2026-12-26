@@ -44,6 +44,8 @@ enum WindowPlacement: UInt32, CaseIterable {
     case rightHalf
     case centered
 
+    var followsWorkArea: Bool { self != .centered }
+
     func frame(in area: CGRect) -> CGRect {
         let leftWidth = floor(area.width / 2)
         switch self {
@@ -56,8 +58,11 @@ enum WindowPlacement: UInt32, CaseIterable {
             return CGRect(x: area.minX + leftWidth, y: area.minY,
                           width: area.width - leftWidth, height: area.height)
         case .centered:
-            return CGRect(x: (area.midX - 499).rounded(), y: (area.midY - 418).rounded(),
-                          width: 998, height: 836)
+            let width = min(998, area.width)
+            let height = min(836, area.height)
+            return CGRect(x: area.minX + floor((area.width - width) / 2),
+                          y: area.minY + floor((area.height - height) / 2),
+                          width: width, height: height)
         }
     }
 }

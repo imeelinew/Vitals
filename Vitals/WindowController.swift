@@ -7,7 +7,7 @@ final class WindowController {
         let pid: pid_t
         let application: AXUIElement
         let electron: Bool
-        var maximized = false
+        var placement: WindowPlacement = .centered
         var requested: CGRect
         var observed: CGRect
         var animation: Task<Void, Never>?
@@ -35,14 +35,12 @@ final class WindowController {
         for state in windows.values { state.animation?.cancel() }
     }
 
-    var hasMaximizedWindows: Bool { windows.values.contains { $0.maximized } }
-
     func moveFocusedWindow(to placement: WindowPlacement) {
-        guard let (application, window, frame, screen) = focusedWindow() else { return }
+        guard let (application, window, frame, screen) = focusedWindow(), window.canResize else { return }
 
         let state = windows[window] ?? State(application, frame: frame)
         windows[window] = state
-        state.maximized = placement == .maximize
+        state.placement = placement
         state.observed = frame
         animate(window, state: state, from: frame, to: placement.frame(in: screen.workArea))
     }
@@ -109,9 +107,9 @@ final class WindowController {
                 guard windows[window] == nil, window.isStandardUnminimized,
                       let frame = window.frame,
                       let screen = ScreenArea.containing(frame, in: screens),
-                      frame.resemblesMaximized(in: screen) else { continue }
+                      frame.resemblesMaximized(in: screen), window.canResize else { continue }
                 let state = State(application, frame: frame)
-                state.maximized = true
+                state.placement = .maximize
                 state.requested = screen.workArea
                 windows[window] = state
                 if !frame.aligns(with: screen.workArea) {
@@ -122,7 +120,7 @@ final class WindowController {
     }
 
     @discardableResult
-    func reconcileMaximizedWindows(respectManualChanges: Bool = true) -> Bool {
+    func reconcileTrackedWindows(respectManualChanges: Bool = true) -> Bool {
         guard AXIsProcessTrusted() else {
             for state in windows.values { state.cancelAnimation() }
             windows.removeAll()
@@ -130,13 +128,13 @@ final class WindowController {
         }
         let screens = ScreenArea.current
         var settled = true
-        for (window, state) in windows where state.maximized {
-            guard let frame = window.frame,
+        for (window, state) in windows where state.placement.followsWorkArea {
+            guard let frame = window.movableFrame,
                   let screen = ScreenArea.containing(frame, in: screens) else {
                 remove(window)
                 continue
             }
-            let target = screen.workArea
+            let target = state.placement.frame(in: screen.workArea)
             let targetChanged = !target.matches(state.requested, tolerance: 1)
             if frame.aligns(with: target) {
                 if targetChanged { state.cancelAnimation() }
@@ -144,8 +142,10 @@ final class WindowController {
                 state.observed = frame
                 continue
             }
-            if respectManualChanges, state.animation == nil, !targetChanged,
-               !frame.matches(state.observed, tolerance: 8) {
+            // A manually detached half must not snap back on the next Dock change.
+            let detachedHalf = state.placement != .maximize && !frame.matches(target, tolerance: 8)
+            if state.animation == nil, !frame.matches(state.observed, tolerance: 8),
+               detachedHalf || (respectManualChanges && !targetChanged) {
                 remove(window)
                 continue
             }
@@ -174,14 +174,17 @@ final class WindowController {
         state.animation = Task { @MainActor [weak self, weak state] in
             guard let state else { return }
             await animator.move(window, application: state.application, pid: state.pid,
-                                from: start, to: target, electron: state.electron, maximized: state.maximized)
+                                from: start, to: target, electron: state.electron, fillsHeight: state.placement.followsWorkArea)
             guard !Task.isCancelled, state.generation == generation, let self else { return }
             state.animation = nil
-            if state.maximized {
-                if let frame = window.frame { state.observed = frame }
-            } else {
+            // A minimum width can make a half impossible. Don't keep retrying
+            // it on every activation after the animator exhausted its retries.
+            guard state.placement.followsWorkArea, let frame = window.frame,
+                  state.placement == .maximize || frame.aligns(with: target) else {
                 windows.removeValue(forKey: window)
+                return
             }
+            state.observed = frame
         }
     }
 }
